@@ -51,6 +51,10 @@ PLATFORMS = [
 # Option keys
 SHOW_PING_KEY = "show_ping"
 
+# Light color cycling persistence
+LIGHT_COLOR_STORAGE_VERSION = 1
+LIGHT_COLOR_STORAGE_KEY_PREFIX = f"{DOMAIN}.light_colors"
+
 # Configuration and options
 CONF_SPA_NAME = "spaname"
 CONF_SPA_IDENTIFIER = "spaidentifier"

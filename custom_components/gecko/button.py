@@ -3,6 +3,7 @@
 import datetime
 import logging
 
+from geckolib import GeckoAutomationFacadeBase
 from geckolib.automation.button import GeckoButton as GeckoLibButton
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -13,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import BUTTON, DOMAIN
 from .const import VERSION as INTEGRATION_VERSION
 from .entity import GeckoEntity, GeckoEntityBase
+from .light_color import GeckoLightColorController
 from .spa_manager import GeckoSpaManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,6 +36,12 @@ async def async_setup_entry(
                 for button in spaman.facade.keypad.buttons
             ]
         )
+        for light in spaman.facade.lights:
+            controller = spaman.get_light_color_controller(light)
+            if controller is not None:
+                buttons.append(
+                    GeckoLightNextColorButton(entry, spaman, light, controller)
+                )
     if spaman.reconnect_button is not None:
         buttons.append(GeckoReconnectButton(entry, spaman))
     if spaman.resync_button is not None:
@@ -146,3 +154,33 @@ class GeckoSnapshotButton(GeckoEntityBase, ButtonEntity):
     def icon(self) -> str:
         """Get the icon for this."""
         return "mdi:magnify-scan"
+
+
+class GeckoLightNextColorButton(GeckoEntityBase, ButtonEntity):
+    """Button to advance a click-cycle light by one color step."""
+
+    def __init__(
+        self,
+        config_entry: ConfigEntry,
+        spaman: GeckoSpaManager,
+        light: GeckoAutomationFacadeBase,
+        controller: GeckoLightColorController,
+    ) -> None:
+        """Initialize the next color button."""
+        super().__init__(
+            spaman,
+            config_entry,
+            f"{light.unique_id}-COLOR-NEXT",
+            f"{light.name} next color",
+            light.parent_name,
+        )
+        self._controller = controller
+
+    async def async_press(self) -> None:
+        """Advance the light to the next color in the cycle."""
+        await self._controller.async_step_next()
+
+    @property
+    def icon(self) -> str:
+        """Return the icon for stepping to the next color."""
+        return "mdi:skip-next"

@@ -28,9 +28,30 @@
     "step": {
       "user": {
         "data": {
-          "show_ping": "Show the ping sensor (will affect log file size)"
+          "show_ping": "Show the ping sensor (will affect log file size)",
+          "light_color_cycle_enabled": "Enable click-to-cycle light color selection",
+          "light_color_sequence": "Light color sequence (comma-separated, in cycle order)",
+          "light_step_off_delay": "Off pulse delay per color step (seconds)",
+          "light_step_on_delay": "On settle delay between color steps (seconds)",
+          "light_command_timeout": "Spa command confirmation timeout (seconds)",
+          "light_cycle_window": "Maximum off pulse window that advances color (seconds)",
+          "light_max_retries": "Maximum retries per unconfirmed command"
+        },
+        "data_description": {
+          "light_color_cycle_enabled": "Exposes direct color selection as light effects, a sync color selector for recalibration, a next-color button, and an out-of-sync diagnostic sensor.",
+          "light_color_sequence": "Ordered list of colors/modes cycled by each rapid off/on click.",
+          "light_step_off_delay": "How long to keep the light confirmed OFF before turning it back ON to advance one color.",
+          "light_step_on_delay": "How long to keep the light confirmed ON between consecutive color steps.",
+          "light_command_timeout": "How long to wait for the spa pack to confirm each ON/OFF state change before retrying.",
+          "light_cycle_window": "If an OFF pulse takes longer than this (e.g. due to retries), cycling stops and flags the color as potentially out of sync.",
+          "light_max_retries": "Number of retry attempts if the spa does not confirm a light ON/OFF command."
         }
       }
+    },
+    "error": {
+      "min_two_colors": "Please enter at least two colors separated by commas.",
+      "duplicate_colors": "Each color name in the sequence must be unique.",
+      "off_delay_exceeds_window": "The off pulse delay must be shorter than the maximum cycle window."
     }
   }
 }

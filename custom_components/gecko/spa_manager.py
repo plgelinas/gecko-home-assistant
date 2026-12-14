@@ -6,14 +6,19 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Self
 
-from geckolib import GeckoAsyncSpaMan, GeckoSpaEvent
+from geckolib import GeckoAsyncSpaMan, GeckoAutomationFacadeBase, GeckoSpaEvent
+from homeassistant.helpers.storage import Store
 
 from .const import (
     BUTTON,
+    LIGHT,
+    LIGHT_COLOR_STORAGE_KEY_PREFIX,
+    LIGHT_COLOR_STORAGE_VERSION,
     PLATFORMS,
     SENSOR,
     SHOW_PING_KEY,
 )
+from .light_color import GeckoLightColorController, LightColorCycleConfig
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -43,11 +48,25 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
         self.platforms: list[str] = []
         self._event_queue: asyncio.Queue = asyncio.Queue()
 
+        self._light_color_store: Store[dict[str, dict[str, Any]]] | None = (
+            Store(
+                hass,
+                LIGHT_COLOR_STORAGE_VERSION,
+                f"{LIGHT_COLOR_STORAGE_KEY_PREFIX}.{entry.entry_id}",
+            )
+            if hass is not None and entry is not None
+            else None
+        )
+        self._light_color_data: dict[str, dict[str, Any]] = {}
+        self._light_color_controllers: dict[str, GeckoLightColorController] = {}
+        self._light_color_save_lock = asyncio.Lock()
+
     async def __aenter__(self) -> Self:
         """Perform async enter."""
         self._closing = False
         await super().__aenter__()
         if self.hass is not None and self.entry is not None:
+            await self._async_load_light_color_data()
             self.add_task(
                 self._queue_loop(), "Home Assistant Gecko Spa Manager", "HASPAMAN"
             )
@@ -56,12 +75,15 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
     async def __aexit__(self, *exc_info: object) -> None:
         """Support async with."""
         self.stop_event_processing()
+        await self.async_detach_light_color_controllers()
         return await super().__aexit__(*exc_info)
 
     def stop_event_processing(self) -> None:
         """Stop processing queued HA events during unload/shutdown."""
         self._closing = True
         self._can_use_facade = False
+        for controller in self._light_color_controllers.values():
+            controller.cancel_active_transition()
         self.cancel_key_tasks("HASPAMAN")
 
     @property
@@ -86,9 +108,7 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
                         continue
                     # Wait for a single update so we have reminders and watercare
                     try:
-                        await asyncio.wait_for(
-                            facade.wait_for_one_update(), timeout=30
-                        )
+                        await asyncio.wait_for(facade.wait_for_one_update(), timeout=30)
                     except Exception:  # noqa: BLE001
                         _LOGGER.warning(
                             "Failed to wait for one update during ready event"
@@ -110,6 +130,7 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
 
                 elif event == GeckoSpaEvent.CLIENT_FACADE_TEARDOWN:
                     self._can_use_facade = False
+                    await self.async_detach_light_color_controllers()
                     await self.reload()
             except asyncio.CancelledError:
                 raise
@@ -131,6 +152,8 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
         if self.hass is None or self.entry is None:
             return True
         if self.platforms:
+            if LIGHT in self.platforms:
+                await self.async_detach_light_color_controllers()
             _LOGGER.debug("Unload platforms %s", self.platforms)
 
             unloaded: bool = await self.hass.config_entries.async_unload_platforms(
@@ -171,3 +194,65 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
         if SHOW_PING_KEY not in self.entry.options:
             return False
         return self.entry.options[SHOW_PING_KEY]
+
+    @property
+    def light_color_config(self) -> LightColorCycleConfig:
+        """Return light color cycling configuration derived from entry options."""
+        if self.entry is None:
+            return LightColorCycleConfig(enabled=False)
+        return LightColorCycleConfig.from_options(self.entry.options)
+
+    async def _async_load_light_color_data(self) -> None:
+        """Load persisted light color tracking data from HA storage."""
+        if self._light_color_store is None:
+            return
+        try:
+            loaded = await self._light_color_store.async_load()
+        except Exception:
+            _LOGGER.exception("Failed to load persisted light color state")
+            return
+        if isinstance(loaded, dict):
+            self._light_color_data = {
+                str(key): dict(val)
+                for key, val in loaded.items()
+                if isinstance(val, dict)
+            }
+
+    async def _async_save_light_color_state(
+        self, light_id: str, state: dict[str, Any]
+    ) -> None:
+        """Persist updated color tracking state for a light."""
+        self._light_color_data[light_id] = dict(state)
+        if self._light_color_store is None:
+            return
+        async with self._light_color_save_lock:
+            await self._light_color_store.async_save(dict(self._light_color_data))
+
+    def get_light_color_controller(
+        self, light: GeckoAutomationFacadeBase
+    ) -> GeckoLightColorController | None:
+        """Return (creating or rebinding as needed) the color controller for a light."""
+        config = self.light_color_config
+        if not config.enabled:
+            return None
+
+        light_id = light.unique_id
+        controller = self._light_color_controllers.get(light_id)
+        if controller is None:
+            controller = GeckoLightColorController(
+                light_id=light_id,
+                config=config,
+                on_persist=self._async_save_light_color_state,
+            )
+            controller.restore_state(self._light_color_data.get(light_id))
+            self._light_color_controllers[light_id] = controller
+        elif controller.config != config:
+            controller.update_config(config)
+
+        controller.attach(light)
+        return controller
+
+    async def async_detach_light_color_controllers(self) -> None:
+        """Detach all light color controllers and cancel active color cycling."""
+        for controller in list(self._light_color_controllers.values()):
+            await controller.async_detach()

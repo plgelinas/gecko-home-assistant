@@ -28,9 +28,30 @@
     "step": {
       "user": {
         "data": {
-          "show_ping": "Afficher le capteur de ping (Affetera la taille du fichier journal)"
+          "show_ping": "Afficher le capteur de ping (affectera la taille du fichier journal)",
+          "light_color_cycle_enabled": "Activer la sélection directe des couleurs de lumière (par rotation de clic)",
+          "light_color_sequence": "Séquence des couleurs de lumière (séparées par des virgules, dans l'ordre)",
+          "light_step_off_delay": "Délai éteint par changement de couleur (secondes)",
+          "light_step_on_delay": "Délai allumé entre deux changements de couleur (secondes)",
+          "light_command_timeout": "Délai de confirmation d'une commande par le spa (secondes)",
+          "light_cycle_window": "Fenêtre maximale éteint pour changer de couleur (secondes)",
+          "light_max_retries": "Nombre maximal de réessais par commande non confirmée"
+        },
+        "data_description": {
+          "light_color_cycle_enabled": "Ajoute le choix direct de couleur dans les effets de la lumière, un sélecteur de synchronisation de position, un bouton couleur suivante et un capteur de désynchronisation.",
+          "light_color_sequence": "Liste ordonnée des couleurs/modes parcourus à chaque clic rapide éteint/allumé.",
+          "light_step_off_delay": "Durée pendant laquelle la lumière reste confirmée éteinte avant de la rallumer pour passer à la couleur suivante.",
+          "light_step_on_delay": "Durée pendant laquelle la lumière reste confirmée allumée entre deux changements consécutifs.",
+          "light_command_timeout": "Temps d'attente maximal pour que le spa confirme chaque changement d'état avant de réessayer.",
+          "light_cycle_window": "Si une coupure dure plus longtemps que cette fenêtre (ex. après réessais), la rotation s'arrête et signale un décalage possible.",
+          "light_max_retries": "Nombre de tentatives supplémentaires si le spa ne confirme pas une commande."
         }
       }
+    },
+    "error": {
+      "min_two_colors": "Veuillez entrer au moins deux couleurs séparées par des virgules.",
+      "duplicate_colors": "Chaque nom de couleur dans la séquence doit être unique.",
+      "off_delay_exceeds_window": "Le délai éteint doit être inférieur à la fenêtre maximale de changement de couleur."
     }
   }
 }
