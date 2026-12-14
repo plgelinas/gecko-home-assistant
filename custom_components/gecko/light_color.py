@@ -34,10 +34,10 @@ DEFAULT_LIGHT_COLOR_SEQUENCE: tuple[str, ...] = (
     "Dégradé rapide",
 )
 DEFAULT_LIGHT_COLOR_CYCLE_ENABLED = True
-DEFAULT_LIGHT_STEP_OFF_DELAY = 0.8
+DEFAULT_LIGHT_STEP_OFF_DELAY = 0.6
 DEFAULT_LIGHT_STEP_ON_DELAY = 1.0
 DEFAULT_LIGHT_COMMAND_TIMEOUT = 1.3
-DEFAULT_LIGHT_CYCLE_WINDOW = 2.5
+DEFAULT_LIGHT_CYCLE_WINDOW = 3.0
 DEFAULT_LIGHT_MAX_RETRIES = 2
 DEFAULT_LIGHT_RESET_ENABLED = True
 DEFAULT_LIGHT_RESET_COLOR = "Carrousel"
@@ -454,6 +454,11 @@ class GeckoLightColorController:
         return self._active_run is not None
 
     @property
+    def is_cancelling_to_off(self) -> bool:
+        """Return True if the active transition is cancelling to turn the light off."""
+        return self._active_run is not None and self._active_run.cancel_to_off
+
+    @property
     def is_sync_uncertain(self) -> bool:
         """Return True if the tracked color may be out of sync with the spa."""
         return self._sync_uncertain
@@ -488,6 +493,12 @@ class GeckoLightColorController:
             "color_sync_status": self.sync_status.value,
             "target_color": self.target_color,
         }
+        if (
+            self.is_cycling
+            and not self.is_cancelling_to_off
+            and self.target_color is not None
+        ):
+            attrs["cycle_progress"] = f"→ {self.target_color}…"
         if self._sync_reason is not None:
             attrs["color_sync_warning"] = self._sync_reason
         return attrs

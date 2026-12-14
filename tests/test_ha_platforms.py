@@ -543,10 +543,23 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
         assert problem_sensor.device_class == ha_binsens.BinarySensorDeviceClass.PROBLEM
         assert problem_sensor.is_on is False
 
-        # Direct color selection via LightEntity.async_turn_on(effect="Green")
+        # Direct color selection via LightEntity.async_turn_on(effect="Green").
+        # Entity stays ON during internal OFF pulses and exposes cycle_progress.
+        saw_steady_on_during_off_pulse = False
         await light_ent.async_turn_on(effect="Green")
+        assert light_ent.is_on is True
+        assert light_ent.extra_state_attributes["cycle_progress"] == "→ Green…"
+        while light_ent._color_controller.is_cycling:
+            if not fake_light.is_on:
+                assert light_ent.is_on is True
+                assert light_ent.effect is not None
+                assert light_ent.extra_state_attributes["cycle_progress"] == "→ Green…"
+                saw_steady_on_during_off_pulse = True
+            await asyncio.sleep(0.01)
         await _wait_idle(light_ent._color_controller)
+        assert saw_steady_on_during_off_pulse is True
         assert light_ent.effect == "Green"
+        assert "cycle_progress" not in light_ent.extra_state_attributes
         assert sync_select.current_option == "Green"
         assert fake_light.physical_color == "Green"
         assert light_ent.update_calls > 0
@@ -588,6 +601,16 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
         ]["spa-LI"]
         assert saved["current_color"] == "Cyan"
         assert saved["sync_uncertain"] is False
+
+        # Cancelling mid-cycle drops is_on and clears cycle_progress
+        await light_ent.async_turn_on(effect="Green")
+        assert light_ent.is_on is True
+        assert light_ent.extra_state_attributes["cycle_progress"] == "→ Green…"
+        await light_ent.async_turn_off()
+        await _wait_idle(light_ent._color_controller)
+        await fake_light.flush()
+        assert light_ent.is_on is False
+        assert "cycle_progress" not in light_ent.extra_state_attributes
 
         # Entity removal unsubscribes all listeners cleanly
         controller = light_ent._color_controller

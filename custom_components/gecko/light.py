@@ -95,7 +95,13 @@ class GeckoLight(GeckoEntity, LightEntity):
 
     @property
     def is_on(self) -> bool:
-        """Return true if the light is on."""
+        """Return true if the light is on (kept steady during color cycling)."""
+        if (
+            self._color_controller is not None
+            and self._color_controller.is_cycling
+            and not self._color_controller.is_cancelling_to_off
+        ):
+            return True
         return self._automation_entity.is_on
 
     @property

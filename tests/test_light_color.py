@@ -276,8 +276,8 @@ class TestSequenceAndConfig(unittest.TestCase):
         default_cfg = LightColorCycleConfig.from_options({})
         assert default_cfg.enabled is True
         assert default_cfg.colors == DEFAULT_LIGHT_COLOR_SEQUENCE
-        assert default_cfg.step_off_delay == 0.8
-        assert default_cfg.cycle_window == 2.5
+        assert default_cfg.step_off_delay == 0.6
+        assert default_cfg.cycle_window == 3.0
         assert default_cfg.reset_enabled is True
         assert default_cfg.reset_color == "Carrousel"
         assert default_cfg.reset_index == 8
@@ -316,10 +316,10 @@ class TestSequenceAndConfig(unittest.TestCase):
             }
         )
         assert corrupted.colors == DEFAULT_LIGHT_COLOR_SEQUENCE
-        assert corrupted.step_off_delay == 0.8
+        assert corrupted.step_off_delay == 0.6
         assert corrupted.step_on_delay == 1.0
         assert corrupted.command_timeout == 1.3
-        assert corrupted.cycle_window == 2.5
+        assert corrupted.cycle_window == 3.0
         assert corrupted.max_retries == 2
 
         defaults = LightColorCycleConfig()
