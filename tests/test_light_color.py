@@ -229,6 +229,13 @@ class TestSequenceAndConfig(unittest.TestCase):
         assert err is None
         assert colors == ("White", "Blue", "Green", "Red")
 
+        default_parsed, default_err = validate_color_sequence(
+            format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE)
+        )
+        assert default_err is None
+        assert default_parsed == DEFAULT_LIGHT_COLOR_SEQUENCE
+        assert len(DEFAULT_LIGHT_COLOR_SEQUENCE) == 12
+
     def test_validate_color_sequence_too_few(self) -> None:
         """Empty or single-item sequences return min_two_colors."""
         assert validate_color_sequence("") == ((), "min_two_colors")

@@ -17,19 +17,21 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-# Placeholder default color sequence until the exact Bullfrog A7 2024 sequence
-# is confirmed. Can also be customized via the integration Options flow.
+# Bullfrog A7 2024 interior LED click-to-cycle sequence (12 modes, in exact
+# hardware cycle order). Can also be customized via the integration Options flow.
 DEFAULT_LIGHT_COLOR_SEQUENCE: tuple[str, ...] = (
-    "White",
-    "Blue",
+    "Rouge",
+    "Vert",
+    "Bleu",
+    "Vert lime",
     "Cyan",
-    "Green",
-    "Yellow",
-    "Orange",
-    "Red",
-    "Violet",
-    "Color Fade",
-    "Color Wheel",
+    "Jaune",
+    "Mauve",
+    "Blanc froid",
+    "Carrousel",
+    "Dégradé lent",
+    "Flash",
+    "Dégradé rapide",
 )
 DEFAULT_LIGHT_COLOR_CYCLE_ENABLED = True
 DEFAULT_LIGHT_STEP_OFF_DELAY = 1.0
