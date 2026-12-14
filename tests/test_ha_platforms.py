@@ -380,11 +380,16 @@ class TestTranslations(unittest.TestCase):
             "light_command_timeout",
             "light_cycle_window",
             "light_max_retries",
+            "light_reset_enabled",
+            "light_reset_color",
+            "light_reset_off_delay",
         }
         expected_error_keys = {
             "min_two_colors",
             "duplicate_colors",
             "off_delay_exceeds_window",
+            "unknown_reset_color",
+            "reset_delay_within_window",
         }
 
         for lang_name, data in (("en", en), ("fr", fr)):
@@ -710,11 +715,40 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
                 lc_mod.OPT_LIGHT_COMMAND_TIMEOUT: 3.5,
                 lc_mod.OPT_LIGHT_CYCLE_WINDOW: 4.5,
                 lc_mod.OPT_LIGHT_MAX_RETRIES: 3,
+                lc_mod.OPT_LIGHT_RESET_ENABLED: True,
+                lc_mod.OPT_LIGHT_RESET_COLOR: "Blue",
+                lc_mod.OPT_LIGHT_RESET_OFF_DELAY: 6.0,
             }
         )
         assert res_ok["type"] == "create_entry"
         assert res_ok["data"][lc_mod.OPT_LIGHT_COLOR_SEQUENCE] == "White, Blue, Red"
         assert res_ok["data"]["show_ping"] is True
+
+        # Invalid hardware reset options (unknown color + delay <= cycle_window)
+        res_bad_reset = await flow.async_step_user(
+            {
+                "show_ping": False,
+                lc_mod.OPT_LIGHT_COLOR_CYCLE_ENABLED: True,
+                lc_mod.OPT_LIGHT_COLOR_SEQUENCE: "White, Blue, Red",
+                lc_mod.OPT_LIGHT_STEP_OFF_DELAY: 1.0,
+                lc_mod.OPT_LIGHT_STEP_ON_DELAY: 1.0,
+                lc_mod.OPT_LIGHT_COMMAND_TIMEOUT: 1.5,
+                lc_mod.OPT_LIGHT_CYCLE_WINDOW: 3.0,
+                lc_mod.OPT_LIGHT_MAX_RETRIES: 2,
+                lc_mod.OPT_LIGHT_RESET_ENABLED: True,
+                lc_mod.OPT_LIGHT_RESET_COLOR: "MissingMode",
+                lc_mod.OPT_LIGHT_RESET_OFF_DELAY: 2.5,
+            }
+        )
+        assert res_bad_reset["type"] == "form"
+        assert (
+            res_bad_reset["errors"][lc_mod.OPT_LIGHT_RESET_COLOR]
+            == "unknown_reset_color"
+        )
+        assert (
+            res_bad_reset["errors"][lc_mod.OPT_LIGHT_RESET_OFF_DELAY]
+            == "reset_delay_within_window"
+        )
 
         # Disabling with empty sequence preserves previous valid sequence on reopen
         res_disabled = await flow.async_step_user(
@@ -810,6 +844,37 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
 
         await spaman.__aexit__(None, None, None)
         assert len(new_light.observers) == 0
+
+    async def test_hardware_resync_button_created_when_reset_enabled(self) -> None:
+        """Auto-resync button is created when reset_color is in sequence."""
+        spaman_mod = importlib.import_module("custom_components.gecko.spa_manager")
+        button_mod = importlib.import_module("custom_components.gecko.button")
+        lc_mod = importlib.import_module("custom_components.gecko.light_color")
+        ha_core = sys.modules["homeassistant.core"]
+        ha_cfg = sys.modules["homeassistant.config_entries"]
+
+        hass = ha_core.HomeAssistant()
+        entry = ha_cfg.ConfigEntry(entry_id="entry-resync-btn", options={})
+        spaman = spaman_mod.GeckoSpaManager("cid", hass, entry)
+        await spaman.__aenter__()
+        fake_light = _FakeGeckoLight(
+            "spa-LI", "Light", lc_mod.DEFAULT_LIGHT_COLOR_SEQUENCE, initial_on=True
+        )
+        spaman.facade = _make_fake_facade([fake_light])
+        spaman._can_use_facade = True
+        hass.data = {"gecko": {entry.entry_id: spaman}}
+
+        buttons: list[Any] = []
+        await button_mod.async_setup_entry(hass, entry, buttons.extend)
+        resync_btns = [
+            b
+            for b in buttons
+            if isinstance(b, button_mod.GeckoLightHardwareResyncButton)
+        ]
+        assert len(resync_btns) == 1
+        assert resync_btns[0].unique_id == "spa-LI-COLOR-RESYNC"
+
+        await spaman.__aexit__(None, None, None)
 
 
 if __name__ == "__main__":

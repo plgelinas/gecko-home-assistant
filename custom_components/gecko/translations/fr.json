@@ -35,7 +35,10 @@
           "light_step_on_delay": "Délai allumé entre deux changements de couleur (secondes)",
           "light_command_timeout": "Délai de confirmation d'une commande par le spa (secondes)",
           "light_cycle_window": "Fenêtre maximale éteint pour changer de couleur (secondes)",
-          "light_max_retries": "Nombre maximal de réessais par commande non confirmée"
+          "light_max_retries": "Nombre maximal de réessais par commande non confirmée",
+          "light_reset_enabled": "Activer le reset matériel par coupure moyenne (auto-resync et raccourci)",
+          "light_reset_color": "Couleur atteinte après un reset matériel",
+          "light_reset_off_delay": "Délai éteint pour le reset matériel (secondes)"
         },
         "data_description": {
           "light_color_cycle_enabled": "Ajoute le choix direct de couleur dans les effets de la lumière, un sélecteur de synchronisation de position, un bouton couleur suivante et un capteur de désynchronisation.",
@@ -44,14 +47,19 @@
           "light_step_on_delay": "Durée pendant laquelle la lumière reste confirmée allumée entre deux changements consécutifs.",
           "light_command_timeout": "Temps d'attente maximal pour que le spa confirme chaque changement d'état avant de réessayer.",
           "light_cycle_window": "Si une coupure dure plus longtemps que cette fenêtre (ex. après réessais), la rotation s'arrête et signale un décalage possible.",
-          "light_max_retries": "Nombre de tentatives supplémentaires si le spa ne confirme pas une commande."
+          "light_max_retries": "Nombre de tentatives supplémentaires si le spa ne confirme pas une commande.",
+          "light_reset_enabled": "Utilise une coupure moyenne (ex. 4 s -> Carrousel sur Bullfrog A7) pour se recalibrer automatiquement en cas de décalage et raccourcir les sauts longs.",
+          "light_reset_color": "Nom de la couleur de la séquence vers laquelle le contrôleur LED revient après une coupure moyenne.",
+          "light_reset_off_delay": "Durée pendant laquelle la lumière reste confirmée éteinte pour déclencher le reset matériel du contrôleur LED."
         }
       }
     },
     "error": {
       "min_two_colors": "Veuillez entrer au moins deux couleurs séparées par des virgules.",
       "duplicate_colors": "Chaque nom de couleur dans la séquence doit être unique.",
-      "off_delay_exceeds_window": "Le délai éteint doit être inférieur à la fenêtre maximale de changement de couleur."
+      "off_delay_exceeds_window": "Le délai éteint doit être inférieur à la fenêtre maximale de changement de couleur.",
+      "unknown_reset_color": "La couleur de reset matériel doit faire partie de la séquence configurée.",
+      "reset_delay_within_window": "Le délai du reset matériel doit être supérieur à la fenêtre maximale de changement de couleur."
     }
   }
 }

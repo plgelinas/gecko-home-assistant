@@ -42,6 +42,10 @@ async def async_setup_entry(
                 buttons.append(
                     GeckoLightNextColorButton(entry, spaman, light, controller)
                 )
+                if controller.has_hardware_reset:
+                    buttons.append(
+                        GeckoLightHardwareResyncButton(entry, spaman, light, controller)
+                    )
     if spaman.reconnect_button is not None:
         buttons.append(GeckoReconnectButton(entry, spaman))
     if spaman.resync_button is not None:
@@ -184,3 +188,34 @@ class GeckoLightNextColorButton(GeckoEntityBase, ButtonEntity):
     def icon(self) -> str:
         """Return the icon for stepping to the next color."""
         return "mdi:skip-next"
+
+
+class GeckoLightHardwareResyncButton(GeckoEntityBase, ButtonEntity):
+    """Button to physically re-home a light to its hardware reset color."""
+
+    def __init__(
+        self,
+        config_entry: ConfigEntry,
+        spaman: GeckoSpaManager,
+        light: GeckoAutomationFacadeBase,
+        controller: GeckoLightColorController,
+    ) -> None:
+        """Initialize the hardware resync button."""
+        super().__init__(
+            spaman,
+            config_entry,
+            f"{light.unique_id}-COLOR-RESYNC",
+            f"{light.name} auto resync color",
+            light.parent_name,
+        )
+        self._entity_category = EntityCategory.CONFIG
+        self._controller = controller
+
+    async def async_press(self) -> None:
+        """Execute a hardware reset OFF pulse to re-home the light color."""
+        await self._controller.async_hardware_resync()
+
+    @property
+    def icon(self) -> str:
+        """Return the icon for hardware color resync."""
+        return "mdi:sync"

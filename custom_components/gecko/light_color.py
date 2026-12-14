@@ -34,11 +34,17 @@ DEFAULT_LIGHT_COLOR_SEQUENCE: tuple[str, ...] = (
     "Dégradé rapide",
 )
 DEFAULT_LIGHT_COLOR_CYCLE_ENABLED = True
-DEFAULT_LIGHT_STEP_OFF_DELAY = 1.0
+DEFAULT_LIGHT_STEP_OFF_DELAY = 0.8
 DEFAULT_LIGHT_STEP_ON_DELAY = 1.0
-DEFAULT_LIGHT_COMMAND_TIMEOUT = 2.0
-DEFAULT_LIGHT_CYCLE_WINDOW = 4.0
+DEFAULT_LIGHT_COMMAND_TIMEOUT = 1.3
+DEFAULT_LIGHT_CYCLE_WINDOW = 2.5
 DEFAULT_LIGHT_MAX_RETRIES = 2
+DEFAULT_LIGHT_RESET_ENABLED = True
+DEFAULT_LIGHT_RESET_COLOR = "Carrousel"
+DEFAULT_LIGHT_RESET_OFF_DELAY = 4.0
+DEFAULT_LIGHT_RESET_WINDOW_MIN = 3.3
+DEFAULT_LIGHT_RESET_WINDOW_MAX = 5.8
+DEFAULT_LIGHT_MEMORY_MIN_OFF = 7.4
 
 MIN_COLORS_REQUIRED = 2
 MIN_STEP_OFF_DELAY = 0.2
@@ -49,11 +55,14 @@ MIN_COMMAND_TIMEOUT = 1.0
 MAX_COMMAND_TIMEOUT = 15.0
 MIN_CYCLE_WINDOW = 0.5
 MAX_CYCLE_WINDOW = 15.0
+MIN_RESET_OFF_DELAY = 1.0
+MAX_RESET_OFF_DELAY = 12.0
 MIN_MAX_RETRIES = 0
 MAX_MAX_RETRIES = 5
 MIN_WINDOW_MARGIN = 0.5
 MIN_EXTERNAL_CYCLE_OFF_SECONDS = 0.2
 DEFAULT_RETRY_BACKOFF_SECONDS = 0.2
+RESET_SHORTCUT_STEP_ADVANTAGE = 2
 
 OPT_LIGHT_COLOR_CYCLE_ENABLED = "light_color_cycle_enabled"
 OPT_LIGHT_COLOR_SEQUENCE = "light_color_sequence"
@@ -62,6 +71,9 @@ OPT_LIGHT_STEP_ON_DELAY = "light_step_on_delay"
 OPT_LIGHT_COMMAND_TIMEOUT = "light_command_timeout"
 OPT_LIGHT_CYCLE_WINDOW = "light_cycle_window"
 OPT_LIGHT_MAX_RETRIES = "light_max_retries"
+OPT_LIGHT_RESET_ENABLED = "light_reset_enabled"
+OPT_LIGHT_RESET_COLOR = "light_reset_color"
+OPT_LIGHT_RESET_OFF_DELAY = "light_reset_off_delay"
 
 
 class LightBackend(Protocol):
@@ -110,6 +122,8 @@ class _TransitionRun:
     cancel_to_off: bool = False
     stop_requested: bool = False
     failed_wind_down: bool = False
+    allow_hardware_reset: bool = True
+    force_hardware_reset: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,6 +250,19 @@ class LightColorCycleConfig:
     max_retries: int = DEFAULT_LIGHT_MAX_RETRIES
     min_external_cycle_off: float = MIN_EXTERNAL_CYCLE_OFF_SECONDS
     retry_backoff: float = DEFAULT_RETRY_BACKOFF_SECONDS
+    reset_enabled: bool = DEFAULT_LIGHT_RESET_ENABLED
+    reset_color: str | None = DEFAULT_LIGHT_RESET_COLOR
+    reset_off_delay: float = DEFAULT_LIGHT_RESET_OFF_DELAY
+    reset_window_min: float = DEFAULT_LIGHT_RESET_WINDOW_MIN
+    reset_window_max: float = DEFAULT_LIGHT_RESET_WINDOW_MAX
+    memory_min_off: float = DEFAULT_LIGHT_MEMORY_MIN_OFF
+
+    @property
+    def reset_index(self) -> int | None:
+        """Return index of the hardware reset color if enabled and present."""
+        if not self.reset_enabled or not self.reset_color:
+            return None
+        return _find_color_index(self.colors, self.reset_color)
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> LightColorCycleConfig:
@@ -279,6 +306,35 @@ class LightColorCycleConfig:
             MIN_MAX_RETRIES,
             MAX_MAX_RETRIES,
         )
+        reset_enabled = bool(
+            options.get(OPT_LIGHT_RESET_ENABLED, DEFAULT_LIGHT_RESET_ENABLED)
+        )
+        raw_reset_color = options.get(OPT_LIGHT_RESET_COLOR, DEFAULT_LIGHT_RESET_COLOR)
+        reset_color = (
+            raw_reset_color.strip()
+            if isinstance(raw_reset_color, str) and raw_reset_color.strip()
+            else None
+        )
+        reset_off_delay = _coerce_float(
+            options.get(OPT_LIGHT_RESET_OFF_DELAY),
+            DEFAULT_LIGHT_RESET_OFF_DELAY,
+            MIN_RESET_OFF_DELAY,
+            MAX_RESET_OFF_DELAY,
+        )
+        if reset_off_delay <= cycle_window:
+            reset_off_delay = min(MAX_RESET_OFF_DELAY, cycle_window + 1.5)
+
+        if math.isclose(reset_off_delay, DEFAULT_LIGHT_RESET_OFF_DELAY) and (
+            cycle_window < DEFAULT_LIGHT_RESET_WINDOW_MIN
+        ):
+            reset_window_min = DEFAULT_LIGHT_RESET_WINDOW_MIN
+            reset_window_max = DEFAULT_LIGHT_RESET_WINDOW_MAX
+            memory_min_off = DEFAULT_LIGHT_MEMORY_MIN_OFF
+        else:
+            reset_window_min = max(cycle_window + 0.3, reset_off_delay - 0.7)
+            reset_window_max = reset_off_delay + 1.8
+            memory_min_off = reset_window_max + 1.6
+
         return cls(
             enabled=enabled,
             colors=colors,
@@ -287,6 +343,12 @@ class LightColorCycleConfig:
             command_timeout=command_timeout,
             cycle_window=cycle_window,
             max_retries=max_retries,
+            reset_enabled=reset_enabled,
+            reset_color=reset_color,
+            reset_off_delay=reset_off_delay,
+            reset_window_min=reset_window_min,
+            reset_window_max=reset_window_max,
+            memory_min_off=memory_min_off,
         )
 
 
@@ -345,6 +407,19 @@ class GeckoLightColorController:
     def enabled(self) -> bool:
         """Return True if color cycling is enabled and configured."""
         return self._config.enabled and len(self._config.colors) >= MIN_COLORS_REQUIRED
+
+    @property
+    def has_hardware_reset(self) -> bool:
+        """Return True if a hardware medium-OFF reset mode is configured."""
+        return self._config.reset_index is not None
+
+    @property
+    def reset_color(self) -> str | None:
+        """Return the color jumped to by a hardware reset pulse, if configured."""
+        reset_idx = self._config.reset_index
+        if reset_idx is None:
+            return None
+        return self._config.colors[reset_idx]
 
     @property
     def config(self) -> LightColorCycleConfig:
@@ -617,17 +692,26 @@ class GeckoLightColorController:
                 self._schedule_save()
                 self._notify_listeners()
 
-    def _handle_turn_on_after_off(self, on_at: float) -> bool:
-        """Advance color index if an OFF->ON transition occurred within cycle window."""
+    def _handle_turn_on_after_off(self, on_at: float) -> bool:  # noqa: PLR0911
+        """
+        Update tracked color on OFF->ON using the 3-zone LED controller model.
+
+        - Short OFF (min_external_cycle_off .. cycle_window): +1 color step.
+        - Medium OFF (reset_window_min .. reset_window_max, when reset enabled):
+          hardware reset to reset_color (clears sync uncertainty).
+        - Ambiguous boundary zones (between step/reset or reset/memory):
+          flag sync_uncertain.
+        - Long OFF (>= memory_min_off, or > cycle_window when reset disabled):
+          memory preserved, no index change.
+        """
         if self._last_turned_off_at is None:
             return False
         off_duration = on_at - self._last_turned_off_at
         self._last_turned_off_at = None
-        if (
-            self._config.min_external_cycle_off
-            <= off_duration
-            <= self._config.cycle_window
-        ):
+        if off_duration < self._config.min_external_cycle_off:
+            return False
+
+        if off_duration <= self._config.cycle_window:
             self._current_index = (self._current_index + 1) % len(self._config.colors)
             _LOGGER.debug(
                 "Light %s rapid off/on (%.2fs) detected; tracked color -> %s",
@@ -636,6 +720,49 @@ class GeckoLightColorController:
                 self.current_color,
             )
             return True
+
+        reset_idx = self._config.reset_index
+        if reset_idx is None:
+            return False
+
+        if off_duration < self._config.reset_window_min:
+            self._sync_uncertain = True
+            self._sync_reason = (
+                f"Off pulse ({off_duration:.1f}s) fell in ambiguous boundary "
+                "between color step and hardware reset"
+            )
+            _LOGGER.warning(
+                "Light %s %s",
+                self.light_id,
+                self._sync_reason,
+            )
+            return True
+
+        if off_duration <= self._config.reset_window_max:
+            self._current_index = reset_idx
+            self._sync_uncertain = False
+            self._sync_reason = None
+            _LOGGER.debug(
+                "Light %s hardware reset off/on (%.2fs) detected; tracked color -> %s",
+                self.light_id,
+                off_duration,
+                self.current_color,
+            )
+            return True
+
+        if off_duration < self._config.memory_min_off:
+            self._sync_uncertain = True
+            self._sync_reason = (
+                f"Off pulse ({off_duration:.1f}s) fell in ambiguous boundary "
+                "between hardware reset and memory"
+            )
+            _LOGGER.warning(
+                "Light %s %s",
+                self.light_id,
+                self._sync_reason,
+            )
+            return True
+
         return False
 
     def _schedule_save(self) -> None:
@@ -696,7 +823,9 @@ class GeckoLightColorController:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def async_select_color(self, color: str) -> None:
+    async def async_select_color(
+        self, color: str, *, allow_hardware_reset: bool = True
+    ) -> None:
         """Select a target color directly, starting or retargeting click-cycling."""
         target_idx = _find_color_index(self._config.colors, color)
         if target_idx is None:
@@ -727,7 +856,10 @@ class GeckoLightColorController:
             if self._command_gen != my_gen or self._light is None:
                 return
 
-        if self.is_on and self._current_index == target_idx:
+        needs_auto_resync = (
+            self._sync_uncertain and allow_hardware_reset and self.has_hardware_reset
+        )
+        if self.is_on and self._current_index == target_idx and not needs_auto_resync:
             if self._pending_direct_off:
                 self._pending_direct_on = True
                 self._pending_direct_off = False
@@ -741,7 +873,46 @@ class GeckoLightColorController:
 
         self._pending_direct_on = False
         self._pending_direct_off = False
-        run = _TransitionRun(target_index=target_idx)
+        run = _TransitionRun(
+            target_index=target_idx,
+            allow_hardware_reset=allow_hardware_reset,
+        )
+        self._active_run = run
+        self._notify_listeners()
+        self._transition_task = asyncio.create_task(self._async_run_transition(run))
+
+    async def async_hardware_resync(self) -> None:
+        """
+        Perform a hardware reset OFF pulse to home the light to reset_color.
+
+        Guarantees physical alignment with reset_color (e.g. Carrousel) and
+        clears any color sync uncertainty without manual calibration.
+        """
+        reset_idx = self._config.reset_index
+        if reset_idx is None:
+            msg = "Hardware reset is not enabled or reset color is not in sequence"
+            raise ValueError(msg)
+
+        if self._light is None:
+            return
+
+        my_gen = self._next_generation()
+        active = self._active_run
+        if active is not None and self._has_active_transition():
+            active.stop_requested = True
+            active.target_index = None
+            self._signal_event.set()
+            await self._async_wait_transition_exit()
+            if self._command_gen != my_gen or self._light is None:
+                return
+
+        self._pending_direct_on = False
+        self._pending_direct_off = False
+        run = _TransitionRun(
+            target_index=reset_idx,
+            allow_hardware_reset=True,
+            force_hardware_reset=True,
+        )
         self._active_run = run
         self._notify_listeners()
         self._transition_task = asyncio.create_task(self._async_run_transition(run))
@@ -761,7 +932,9 @@ class GeckoLightColorController:
             else self._current_index
         )
         next_idx = (base_idx + 1) % len(self._config.colors)
-        await self.async_select_color(self._config.colors[next_idx])
+        await self.async_select_color(
+            self._config.colors[next_idx], allow_hardware_reset=False
+        )
 
     async def async_turn_on(self) -> None:
         """Turn on the light while preserving its remembered color."""
@@ -845,12 +1018,131 @@ class GeckoLightColorController:
         await self._async_save()
         self._notify_listeners()
 
+    def _should_use_hardware_reset(self, run: _TransitionRun) -> bool:
+        """Return True if this transition should start with a hardware reset pulse."""
+        reset_idx = self._config.reset_index
+        if (
+            reset_idx is None
+            or not run.allow_hardware_reset
+            or run.target_index is None
+        ):
+            return False
+        if run.force_hardware_reset or self._sync_uncertain:
+            return True
+        n = len(self._config.colors)
+        direct_steps = (run.target_index - self._current_index) % n
+        if direct_steps == 0:
+            return False
+        reset_steps = (run.target_index - reset_idx) % n
+        return direct_steps > reset_steps + RESET_SHORTCUT_STEP_ADVANTAGE
+
+    async def _async_execute_hardware_reset(  # noqa: PLR0911
+        self, run: _TransitionRun
+    ) -> tuple[bool, int | None]:
+        """Execute one hardware reset OFF pulse to home the light to reset_color."""
+        reset_idx = self._config.reset_index
+        if reset_idx is None:
+            return False, None
+
+        step_off = await self._async_step_off_phase(
+            run, hold_delay=self._config.reset_off_delay
+        )
+        if step_off is None:
+            return False, None
+
+        if (
+            self._light is None
+            or self.is_on
+            or (self._relay_change_count != step_off.confirmed_seq)
+        ):
+            if self._light is not None:
+                if run.stop_requested:
+                    run.failed_wind_down = True
+                await self._async_mark_uncertain(
+                    "Light turned back on externally during hardware reset"
+                )
+            return False, None
+
+        result = await self._async_set_light_state_confirmed(
+            run,
+            desired_on=True,
+            cancel_on_stop=False,
+            cancel_on_off=False,
+            skip_retries_on_off=True,
+        )
+        if self._light is None:
+            return False, None
+        if (
+            not result.confirmed
+            or result.confirmed_at is None
+            or result.confirmed_seq is None
+        ):
+            self._last_turned_off_at = step_off.confirmed_at
+            if run.stop_requested:
+                run.failed_wind_down = True
+            await self._async_mark_uncertain(
+                "Turn-on command not confirmed by spa after hardware reset"
+            )
+            return False, None
+
+        confirmed_off_duration = result.confirmed_at - step_off.confirmed_at
+        max_off_duration = result.confirmed_at - step_off.first_sent_at
+        self._last_turned_on_at = result.confirmed_at
+        if (
+            confirmed_off_duration < self._config.reset_window_min
+            or max_off_duration > self._config.reset_window_max
+        ):
+            if run.stop_requested:
+                run.failed_wind_down = True
+            await self._async_mark_uncertain(
+                f"Hardware reset pulse ({confirmed_off_duration:.1f}s.."
+                f"{max_off_duration:.1f}s) outside "
+                f"[{self._config.reset_window_min:.1f}s, "
+                f"{self._config.reset_window_max:.1f}s]"
+            )
+            return False, None
+
+        self._current_index = reset_idx
+        self._sync_uncertain = False
+        self._sync_reason = None
+        _LOGGER.debug(
+            "Light %s hardware-reset to %s (off %.2fs, max %.2fs)",
+            self.light_id,
+            self.current_color,
+            confirmed_off_duration,
+            max_off_duration,
+        )
+        await self._async_save()
+        self._notify_listeners()
+
+        if self._relay_change_count != result.confirmed_seq:
+            await self._async_handle_post_step_change()
+            return False, None
+        return True, result.confirmed_seq
+
     async def _async_run_transition(self, run: _TransitionRun) -> None:
         """Run the state-confirmed click-cycling loop until target is reached."""
         try:
             ok, on_confirmed_seq = await self._async_ensure_on_for_transition(run)
             if not ok:
                 return
+
+            if (
+                not run.cancel_to_off
+                and not run.stop_requested
+                and self._should_use_hardware_reset(run)
+            ):
+                if not await self._async_wait_post_on_settle(
+                    run,
+                    on_confirmed_seq,
+                    stop_when_target_reached=not (
+                        run.force_hardware_reset or self._sync_uncertain
+                    ),
+                ):
+                    return
+                ok, on_confirmed_seq = await self._async_execute_hardware_reset(run)
+                if not ok:
+                    return
 
             while (
                 not run.cancel_to_off
@@ -947,7 +1239,11 @@ class GeckoLightColorController:
         return False, None
 
     async def _async_wait_post_on_settle(
-        self, run: _TransitionRun, on_confirmed_seq: int | None
+        self,
+        run: _TransitionRun,
+        on_confirmed_seq: int | None,
+        *,
+        stop_when_target_reached: bool = True,
     ) -> bool:
         """Wait for the configured ON settle delay before starting the next step."""
         if not self.is_on:
@@ -984,7 +1280,7 @@ class GeckoLightColorController:
             remaining,
             expected_on=True,
             expected_seq=expected_seq,
-            stop_when_target_reached=True,
+            stop_when_target_reached=stop_when_target_reached,
             cancel_on_stop=True,
             cancel_on_off=True,
         )
@@ -1011,8 +1307,10 @@ class GeckoLightColorController:
             return False, None
         return await self._async_step_on_phase(run, step_off)
 
-    async def _async_step_off_phase(self, run: _TransitionRun) -> _StepOffResult | None:
-        """Turn the light OFF, confirm, and hold for step_off_delay."""
+    async def _async_step_off_phase(
+        self, run: _TransitionRun, *, hold_delay: float | None = None
+    ) -> _StepOffResult | None:
+        """Turn the light OFF, confirm, and hold for hold_delay (or step_off_delay)."""
         if self._light is None:
             return None
         if not self.is_on:
@@ -1057,7 +1355,7 @@ class GeckoLightColorController:
         # If sync_color() was requested, finish turning back ON so the light stays ON.
         wait_outcome = await self._async_wait_stable(
             run,
-            self._config.step_off_delay,
+            self._config.step_off_delay if hold_delay is None else hold_delay,
             expected_on=False,
             expected_seq=result.confirmed_seq,
             stop_when_target_reached=False,

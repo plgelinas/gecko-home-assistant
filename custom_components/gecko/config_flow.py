@@ -26,16 +26,21 @@ from .light_color import (
     DEFAULT_LIGHT_COMMAND_TIMEOUT,
     DEFAULT_LIGHT_CYCLE_WINDOW,
     DEFAULT_LIGHT_MAX_RETRIES,
+    DEFAULT_LIGHT_RESET_COLOR,
+    DEFAULT_LIGHT_RESET_ENABLED,
+    DEFAULT_LIGHT_RESET_OFF_DELAY,
     DEFAULT_LIGHT_STEP_OFF_DELAY,
     DEFAULT_LIGHT_STEP_ON_DELAY,
     MAX_COMMAND_TIMEOUT,
     MAX_CYCLE_WINDOW,
     MAX_MAX_RETRIES,
+    MAX_RESET_OFF_DELAY,
     MAX_STEP_OFF_DELAY,
     MAX_STEP_ON_DELAY,
     MIN_COMMAND_TIMEOUT,
     MIN_CYCLE_WINDOW,
     MIN_MAX_RETRIES,
+    MIN_RESET_OFF_DELAY,
     MIN_STEP_OFF_DELAY,
     MIN_STEP_ON_DELAY,
     OPT_LIGHT_COLOR_CYCLE_ENABLED,
@@ -43,6 +48,9 @@ from .light_color import (
     OPT_LIGHT_COMMAND_TIMEOUT,
     OPT_LIGHT_CYCLE_WINDOW,
     OPT_LIGHT_MAX_RETRIES,
+    OPT_LIGHT_RESET_COLOR,
+    OPT_LIGHT_RESET_ENABLED,
+    OPT_LIGHT_RESET_OFF_DELAY,
     OPT_LIGHT_STEP_OFF_DELAY,
     OPT_LIGHT_STEP_ON_DELAY,
     format_color_sequence,
@@ -252,6 +260,36 @@ class GeckoOptionsFlowHandler(config_entries.OptionsFlow):
                 if off_delay >= cycle_window:
                     errors[OPT_LIGHT_STEP_OFF_DELAY] = "off_delay_exceeds_window"
 
+                reset_enabled = bool(
+                    user_input.get(OPT_LIGHT_RESET_ENABLED, DEFAULT_LIGHT_RESET_ENABLED)
+                )
+                if reset_enabled:
+                    raw_reset_color = user_input.get(
+                        OPT_LIGHT_RESET_COLOR, DEFAULT_LIGHT_RESET_COLOR
+                    )
+                    reset_color = (
+                        raw_reset_color.strip()
+                        if isinstance(raw_reset_color, str)
+                        else ""
+                    )
+                    if (
+                        reset_color
+                        and parsed_colors
+                        and not any(
+                            c.casefold() == reset_color.casefold()
+                            for c in parsed_colors
+                        )
+                    ):
+                        errors[OPT_LIGHT_RESET_COLOR] = "unknown_reset_color"
+
+                    reset_off_delay = float(
+                        user_input.get(
+                            OPT_LIGHT_RESET_OFF_DELAY, DEFAULT_LIGHT_RESET_OFF_DELAY
+                        )
+                    )
+                    if reset_off_delay <= cycle_window:
+                        errors[OPT_LIGHT_RESET_OFF_DELAY] = "reset_delay_within_window"
+
                 if not errors:
                     self.options.update(user_input)
                     self.options[OPT_LIGHT_COLOR_SEQUENCE] = format_color_sequence(
@@ -335,6 +373,27 @@ class GeckoOptionsFlowHandler(config_entries.OptionsFlow):
                     ): vol.All(
                         vol.Coerce(int),
                         vol.Range(min=MIN_MAX_RETRIES, max=MAX_MAX_RETRIES),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_RESET_ENABLED,
+                        default=current.get(
+                            OPT_LIGHT_RESET_ENABLED, DEFAULT_LIGHT_RESET_ENABLED
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        OPT_LIGHT_RESET_COLOR,
+                        default=current.get(
+                            OPT_LIGHT_RESET_COLOR, DEFAULT_LIGHT_RESET_COLOR
+                        ),
+                    ): str,
+                    vol.Required(
+                        OPT_LIGHT_RESET_OFF_DELAY,
+                        default=current.get(
+                            OPT_LIGHT_RESET_OFF_DELAY, DEFAULT_LIGHT_RESET_OFF_DELAY
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_RESET_OFF_DELAY, max=MAX_RESET_OFF_DELAY),
                     ),
                 }
             ),

@@ -61,6 +61,9 @@ class SimulatedSpaLight:
         ack_delay: float = 0.005,
         hw_min_off: float = 0.01,
         hw_cycle_window: float = 0.25,
+        hw_reset_index: int | None = None,
+        hw_reset_min: float = 0.30,
+        hw_reset_max: float = 0.60,
     ) -> None:
         """Initialize the simulated spa light and physical bulb state."""
         self.colors = colors
@@ -69,6 +72,9 @@ class SimulatedSpaLight:
         self.ack_delay = ack_delay
         self.hw_min_off = hw_min_off
         self.hw_cycle_window = hw_cycle_window
+        self.hw_reset_index = hw_reset_index
+        self.hw_reset_min = hw_reset_min
+        self.hw_reset_max = hw_reset_max
 
         self.observers: list[Callable[[Any, Any, Any], None]] = []
         self.turn_on_calls = 0
@@ -115,6 +121,11 @@ class SimulatedSpaLight:
                 off_dur = now - self._last_off_at
                 if self.hw_min_off <= off_dur <= self.hw_cycle_window:
                     self.physical_index = (self.physical_index + 1) % len(self.colors)
+                elif (
+                    self.hw_reset_index is not None
+                    and self.hw_reset_min <= off_dur <= self.hw_reset_max
+                ):
+                    self.physical_index = self.hw_reset_index
             self._last_off_at = None
 
         for obs in list(self.observers):
@@ -265,8 +276,12 @@ class TestSequenceAndConfig(unittest.TestCase):
         default_cfg = LightColorCycleConfig.from_options({})
         assert default_cfg.enabled is True
         assert default_cfg.colors == DEFAULT_LIGHT_COLOR_SEQUENCE
-        assert default_cfg.step_off_delay == 1.0
-        assert default_cfg.cycle_window == 4.0
+        assert default_cfg.step_off_delay == 0.8
+        assert default_cfg.cycle_window == 2.5
+        assert default_cfg.reset_enabled is True
+        assert default_cfg.reset_color == "Carrousel"
+        assert default_cfg.reset_index == 8
+        assert default_cfg.reset_off_delay == 4.0
 
         clamped = LightColorCycleConfig.from_options(
             {
@@ -286,6 +301,7 @@ class TestSequenceAndConfig(unittest.TestCase):
         assert clamped.command_timeout == 15.0
         assert clamped.cycle_window > clamped.step_off_delay
         assert clamped.max_retries == 0
+        assert clamped.reset_index is None
 
     def test_config_corrupted_non_iterable_nan_and_default_retry_budget(self) -> None:
         """Corrupted non-iterable/NaN/bool options fall back; defaults fit retries."""
@@ -300,16 +316,23 @@ class TestSequenceAndConfig(unittest.TestCase):
             }
         )
         assert corrupted.colors == DEFAULT_LIGHT_COLOR_SEQUENCE
-        assert corrupted.step_off_delay == 1.0
+        assert corrupted.step_off_delay == 0.8
         assert corrupted.step_on_delay == 1.0
-        assert corrupted.command_timeout == 2.0
-        assert corrupted.cycle_window == 4.0
+        assert corrupted.command_timeout == 1.3
+        assert corrupted.cycle_window == 2.5
         assert corrupted.max_retries == 2
 
         defaults = LightColorCycleConfig()
         assert (
             defaults.step_off_delay + defaults.command_timeout + defaults.retry_backoff
             < defaults.cycle_window
+        )
+        assert defaults.cycle_window < defaults.reset_window_min
+        assert (
+            defaults.reset_window_min
+            < defaults.reset_off_delay
+            < defaults.reset_window_max
+            < defaults.memory_min_off
         )
 
 
@@ -1183,6 +1206,213 @@ class TestGeckoLightColorController(unittest.IsolatedAsyncioTestCase):
         # Reject invalid <2 color configs
         with self.assertRaises(ValueError):
             ctrl.update_config(LightColorCycleConfig(colors=("OnlyOne",)))
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_three_zone_external_off_on_tracking_and_grey_zones(self) -> None:
+        """External OFF->ON tracks +1, grey zones (uncertain), reset, and memory."""
+        cfg = LightColorCycleConfig(
+            colors=DEFAULT_LIGHT_COLOR_SEQUENCE,
+            step_off_delay=0.03,
+            step_on_delay=0.03,
+            command_timeout=0.08,
+            cycle_window=0.20,
+            min_external_cycle_off=0.01,
+            retry_backoff=0.01,
+            reset_enabled=True,
+            reset_color="Carrousel",
+            reset_off_delay=0.34,
+            reset_window_min=0.28,
+            reset_window_max=0.50,
+            memory_min_off=0.60,
+        )
+        light = SimulatedSpaLight(
+            cfg.colors,
+            initial_on=True,
+            initial_color_index=0,
+            hw_min_off=0.01,
+            hw_cycle_window=0.20,
+            hw_reset_index=8,
+            hw_reset_min=0.28,
+            hw_reset_max=0.50,
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+
+        # Zone 1 (0.05s): +1 -> Vert
+        light.set_external_state(new_state=False)
+        await asyncio.sleep(0.05)
+        light.set_external_state(new_state=True)
+        assert ctrl.current_color == "Vert"
+        assert light.physical_color == "Vert"
+        assert ctrl.is_sync_uncertain is False
+
+        # Grey zone 1 (0.24s, between 0.20 and 0.28) -> uncertain
+        light.set_external_state(new_state=False)
+        await asyncio.sleep(0.24)
+        light.set_external_state(new_state=True)
+        assert ctrl.is_sync_uncertain is True
+
+        # Zone 2 (0.34s, inside [0.28, 0.50]) -> hardware reset to Carrousel
+        light.set_external_state(new_state=False)
+        await asyncio.sleep(0.34)
+        light.set_external_state(new_state=True)
+        assert ctrl.current_color == "Carrousel"
+        assert light.physical_color == "Carrousel"
+        assert ctrl.is_sync_uncertain is False
+
+        # Grey zone 2 (0.54s, between 0.50 and 0.60) -> uncertain
+        light.set_external_state(new_state=False)
+        await asyncio.sleep(0.54)
+        light.set_external_state(new_state=True)
+        assert ctrl.is_sync_uncertain is True
+
+        # Re-sync to Bleu, then Zone 3 (>= 0.60s) -> memory keeps Bleu
+        await ctrl.async_sync_color("Bleu")
+        light.physical_index = 2
+        light.set_external_state(new_state=False)
+        await asyncio.sleep(0.66)
+        light.set_external_state(new_state=True)
+        assert ctrl.current_color == "Bleu"
+        assert light.physical_color == "Bleu"
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_hardware_resync_button_and_auto_recovery_on_select(self) -> None:
+        """async_hardware_resync homes to Carrousel; uncertain select auto-resyncs."""
+        cfg = LightColorCycleConfig(
+            colors=DEFAULT_LIGHT_COLOR_SEQUENCE,
+            step_off_delay=0.03,
+            step_on_delay=0.03,
+            command_timeout=0.08,
+            cycle_window=0.20,
+            min_external_cycle_off=0.01,
+            retry_backoff=0.01,
+            reset_enabled=True,
+            reset_color="Carrousel",
+            reset_off_delay=0.34,
+            reset_window_min=0.28,
+            reset_window_max=0.50,
+            memory_min_off=0.60,
+        )
+        # Physical bulb is out of sync on Jaune (5), controller thinks Rouge (0)
+        light = SimulatedSpaLight(
+            cfg.colors,
+            initial_on=True,
+            initial_color_index=5,
+            hw_min_off=0.01,
+            hw_cycle_window=0.20,
+            hw_reset_index=8,
+            hw_reset_min=0.28,
+            hw_reset_max=0.50,
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+        ctrl.restore_state(
+            {
+                "current_color": "Rouge",
+                "sync_uncertain": True,
+                "sync_reason": "Simulated desync",
+            }
+        )
+
+        # Explicit hardware resync homes both physical & tracked to Carrousel
+        await ctrl.async_hardware_resync()
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Carrousel"
+        assert light.physical_color == "Carrousel"
+        assert ctrl.is_sync_uncertain is False
+
+        # Desync again: physical is Cyan (4), controller thinks Rouge (0, uncertain)
+        # Selecting Rouge (same as tracked!) still auto-resyncs via Carrousel -> Rouge
+        light.physical_index = 4
+        ctrl.restore_state(
+            {
+                "current_color": "Rouge",
+                "sync_uncertain": True,
+                "sync_reason": "Power cut",
+            }
+        )
+        await ctrl.async_select_color("Rouge")
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Rouge"
+        assert light.physical_color == "Rouge"
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_hardware_reset_shortcut_and_step_next_no_reset(self) -> None:
+        """Distant targets use Reset shortcut; short hops and step_next do not."""
+        cfg = LightColorCycleConfig(
+            colors=DEFAULT_LIGHT_COLOR_SEQUENCE,
+            step_off_delay=0.03,
+            step_on_delay=0.03,
+            command_timeout=0.08,
+            cycle_window=0.20,
+            min_external_cycle_off=0.01,
+            retry_backoff=0.01,
+            reset_enabled=True,
+            reset_color="Carrousel",
+            reset_off_delay=0.34,
+            reset_window_min=0.28,
+            reset_window_max=0.50,
+            memory_min_off=0.60,
+        )
+        light = SimulatedSpaLight(
+            cfg.colors,
+            initial_on=True,
+            initial_color_index=0,
+            hw_min_off=0.01,
+            hw_cycle_window=0.20,
+            hw_reset_index=8,
+            hw_reset_min=0.28,
+            hw_reset_max=0.50,
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+
+        # Rouge (0) -> Carrousel (8): 1 reset pulse instead of 8 clicks!
+        await ctrl.async_select_color("Carrousel")
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Carrousel"
+        assert light.physical_color == "Carrousel"
+        assert light.turn_off_calls == 1
+
+        # Sync back to Rouge (0), go to Dégradé rapide (11): 1 reset + 3 steps = 4 OFFs
+        await ctrl.async_sync_color("Rouge")
+        light.physical_index = 0
+        light.turn_off_calls = 0
+        await ctrl.async_select_color("Dégradé rapide")
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Dégradé rapide"
+        assert light.physical_color == "Dégradé rapide"
+        assert light.turn_off_calls == 4
+
+        # Short hop Rouge (0) -> Bleu (2): 2 normal clicks (no reset!)
+        await ctrl.async_sync_color("Rouge")
+        light.physical_index = 0
+        light.turn_off_calls = 0
+        await ctrl.async_select_color("Bleu")
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Bleu"
+        assert light.physical_color == "Bleu"
+        assert light.turn_off_calls == 2
+
+        # step_next while uncertain must still only advance +1 (no reset jump)
+        ctrl.restore_state(
+            {
+                "current_color": "Bleu",
+                "sync_uncertain": True,
+                "sync_reason": "Ambiguous",
+            }
+        )
+        light.turn_off_calls = 0
+        await ctrl.async_step_next()
+        await _wait_idle(ctrl)
+        assert ctrl.current_color == "Vert lime"
+        assert light.physical_color == "Vert lime"
+        assert light.turn_off_calls == 1
 
         await ctrl.async_detach()
         await light.flush()

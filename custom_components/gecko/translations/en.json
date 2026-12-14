@@ -35,7 +35,10 @@
           "light_step_on_delay": "On settle delay between color steps (seconds)",
           "light_command_timeout": "Spa command confirmation timeout (seconds)",
           "light_cycle_window": "Maximum off pulse window that advances color (seconds)",
-          "light_max_retries": "Maximum retries per unconfirmed command"
+          "light_max_retries": "Maximum retries per unconfirmed command",
+          "light_reset_enabled": "Enable hardware medium-OFF reset (auto-resync & shortcut)",
+          "light_reset_color": "Color reached after a hardware reset pulse",
+          "light_reset_off_delay": "Off pulse delay for hardware reset (seconds)"
         },
         "data_description": {
           "light_color_cycle_enabled": "Exposes direct color selection as light effects, a sync color selector for recalibration, a next-color button, and an out-of-sync diagnostic sensor.",
@@ -44,14 +47,19 @@
           "light_step_on_delay": "How long to keep the light confirmed ON between consecutive color steps.",
           "light_command_timeout": "How long to wait for the spa pack to confirm each ON/OFF state change before retrying.",
           "light_cycle_window": "If an OFF pulse takes longer than this (e.g. due to retries), cycling stops and flags the color as potentially out of sync.",
-          "light_max_retries": "Number of retry attempts if the spa does not confirm a light ON/OFF command."
+          "light_max_retries": "Number of retry attempts if the spa does not confirm a light ON/OFF command.",
+          "light_reset_enabled": "Uses a medium OFF pulse (e.g. 4s -> Carrousel on Bullfrog A7) to auto-resync after desync and take shortcuts to distant colors.",
+          "light_reset_color": "Color name from the sequence that the LED controller jumps to after a medium OFF pulse.",
+          "light_reset_off_delay": "How long to keep the light confirmed OFF to trigger the LED controller's hardware reset."
         }
       }
     },
     "error": {
       "min_two_colors": "Please enter at least two colors separated by commas.",
       "duplicate_colors": "Each color name in the sequence must be unique.",
-      "off_delay_exceeds_window": "The off pulse delay must be shorter than the maximum cycle window."
+      "off_delay_exceeds_window": "The off pulse delay must be shorter than the maximum cycle window.",
+      "unknown_reset_color": "The hardware reset color must match a color in the sequence.",
+      "reset_delay_within_window": "The hardware reset delay must be longer than the maximum cycle window."
     }
   }
 }
