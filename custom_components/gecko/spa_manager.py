@@ -11,7 +11,6 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     BUTTON,
-    LIGHT,
     LIGHT_COLOR_STORAGE_KEY_PREFIX,
     LIGHT_COLOR_STORAGE_VERSION,
     PLATFORMS,
@@ -75,8 +74,10 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
     async def __aexit__(self, *exc_info: object) -> None:
         """Support async with."""
         self.stop_event_processing()
-        await self.async_detach_light_color_controllers()
-        return await super().__aexit__(*exc_info)
+        try:
+            await self.async_detach_light_color_controllers()
+        finally:
+            await super().__aexit__(*exc_info)
 
     def stop_event_processing(self) -> None:
         """Stop processing queued HA events during unload/shutdown."""
@@ -152,7 +153,7 @@ class GeckoSpaManager(GeckoAsyncSpaMan):
         if self.hass is None or self.entry is None:
             return True
         if self.platforms:
-            if LIGHT in self.platforms:
+            if self._light_color_controllers:
                 await self.async_detach_light_color_controllers()
             _LOGGER.debug("Unload platforms %s", self.platforms)
 

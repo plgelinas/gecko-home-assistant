@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,7 +34,7 @@ DEFAULT_LIGHT_COLOR_SEQUENCE: tuple[str, ...] = (
 DEFAULT_LIGHT_COLOR_CYCLE_ENABLED = True
 DEFAULT_LIGHT_STEP_OFF_DELAY = 1.0
 DEFAULT_LIGHT_STEP_ON_DELAY = 1.0
-DEFAULT_LIGHT_COMMAND_TIMEOUT = 3.0
+DEFAULT_LIGHT_COMMAND_TIMEOUT = 2.0
 DEFAULT_LIGHT_CYCLE_WINDOW = 4.0
 DEFAULT_LIGHT_MAX_RETRIES = 2
 
@@ -98,12 +100,43 @@ class _WaitOutcome(StrEnum):
     DETACHED = "detached"
 
 
-def _split_raw_sequence(raw: str | Sequence[str]) -> list[str]:
-    """Split a raw color sequence string or iterable into stripped non-empty items."""
+@dataclass
+class _TransitionRun:
+    """Mutable control state scoped to a single click-cycling transition."""
+
+    target_index: int | None
+    cancel_to_off: bool = False
+    stop_requested: bool = False
+    failed_wind_down: bool = False
+
+
+@dataclass(frozen=True)
+class _StepOffResult:
+    """Confirmed timing metadata from the OFF phase of a color step."""
+
+    first_sent_at: float
+    confirmed_at: float
+    confirmed_seq: int
+
+
+@dataclass(frozen=True)
+class _ConfirmResult:
+    """Result of waiting for a light command to be confirmed by the spa."""
+
+    confirmed: bool
+    first_sent_at: float | None = None
+    confirmed_at: float | None = None
+    confirmed_seq: int | None = None
+
+
+def _split_raw_sequence(raw: Any) -> list[str]:
+    """Split a raw color sequence string or sequence into stripped non-empty items."""
     if isinstance(raw, str):
         items = raw.replace("\n", ",").split(",")
-    else:
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
         items = [str(item) for item in raw]
+    else:
+        return []
     return [item.strip() for item in items if item.strip()]
 
 
@@ -153,16 +186,22 @@ def format_color_sequence(colors: Sequence[str]) -> str:
 
 
 def _coerce_float(value: Any, default: float, minimum: float, maximum: float) -> float:
-    """Coerce an option value to a clamped float."""
+    """Coerce an option value to a finite clamped float."""
+    if isinstance(value, bool):
+        return default
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     return max(minimum, min(maximum, parsed))
 
 
 def _coerce_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     """Coerce an option value to a clamped int."""
+    if isinstance(value, bool):
+        return default
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -279,17 +318,21 @@ class GeckoLightColorController:
         self._sync_reason: str | None = None
         self._dirty_persist = False
 
-        self._target_index: int | None = None
-        self._is_cycling = False
-        self._cancel_to_off = False
-        self._stop_requested = False
+        self._active_run: _TransitionRun | None = None
         self._command_gen = 0
+        self._sync_gen = 0
 
         self._last_known_is_on: bool | None = None
+        self._relay_change_count = 0
+        self._last_relay_off_at: float | None = None
+        self._last_relay_on_at: float | None = None
         self._last_turned_off_at: float | None = None
         self._last_turned_on_at: float | None = None
+        self._pending_direct_on = False
+        self._pending_direct_off = False
         self._awaiting_state: bool | None = None
         self._awaiting_confirmed_at: float | None = None
+        self._awaiting_confirmed_seq: int | None = None
 
         self._transition_task: asyncio.Task[None] | None = None
         self._pending_saves: set[asyncio.Task[None]] = set()
@@ -324,14 +367,14 @@ class GeckoLightColorController:
     @property
     def target_color(self) -> str | None:
         """Return the target color while cycling, or None if idle."""
-        if self._target_index is None:
+        if self._active_run is None or self._active_run.target_index is None:
             return None
-        return self._config.colors[self._target_index]
+        return self._config.colors[self._active_run.target_index]
 
     @property
     def is_cycling(self) -> bool:
         """Return True while a color transition is in progress."""
-        return self._is_cycling
+        return self._active_run is not None
 
     @property
     def is_sync_uncertain(self) -> bool:
@@ -346,7 +389,7 @@ class GeckoLightColorController:
     @property
     def sync_status(self) -> LightColorSyncStatus:
         """Return the current synchronization status."""
-        if self._is_cycling:
+        if self.is_cycling:
             return LightColorSyncStatus.CYCLING
         if self._sync_uncertain:
             return LightColorSyncStatus.UNCERTAIN
@@ -421,7 +464,11 @@ class GeckoLightColorController:
             return
 
         saved_idx = data.get("current_index")
-        if isinstance(saved_idx, int) and 0 <= saved_idx < len(self._config.colors):
+        if (
+            isinstance(saved_idx, int)
+            and not isinstance(saved_idx, bool)
+            and 0 <= saved_idx < len(self._config.colors)
+        ):
             self._current_index = saved_idx
         else:
             self._current_index = 0
@@ -433,6 +480,13 @@ class GeckoLightColorController:
 
     def update_config(self, config: LightColorCycleConfig) -> None:
         """Update configuration, preserving current color mapping if possible."""
+        if len(config.colors) < MIN_COLORS_REQUIRED:
+            msg = (
+                f"Color sequence must contain at least {MIN_COLORS_REQUIRED} colors; "
+                f"got {len(config.colors)}"
+            )
+            raise ValueError(msg)
+
         previous_color = self.current_color
         previous_target = self.target_color
         self._config = config
@@ -446,9 +500,14 @@ class GeckoLightColorController:
             self._sync_reason = (
                 f"Previous color '{previous_color}' is not in the updated sequence"
             )
+            self._dirty_persist = True
+            self._schedule_save()
 
-        if previous_target is not None:
-            self._target_index = _find_color_index(config.colors, previous_target)
+        if self._active_run is not None and previous_target is not None:
+            self._active_run.target_index = _find_color_index(
+                config.colors, previous_target
+            )
+            self._signal_event.set()
         self._notify_listeners()
 
     def attach(self, light: LightBackend) -> None:
@@ -459,6 +518,11 @@ class GeckoLightColorController:
         self._light = light
         self._last_known_is_on = bool(light.is_on)
         self._last_turned_off_at = None
+        self._last_turned_on_at = None
+        self._last_relay_off_at = None
+        self._last_relay_on_at = None
+        self._pending_direct_on = False
+        self._pending_direct_off = False
         if hasattr(light, "watch"):
             light.watch(self._on_light_change)
 
@@ -474,6 +538,8 @@ class GeckoLightColorController:
         """Detach from the light backend, cancel active cycling, and flush storage."""
         self._unwatch_light()
         self._light = None
+        self._pending_direct_on = False
+        self._pending_direct_off = False
         was_interrupted = False
 
         task = self._transition_task
@@ -485,10 +551,7 @@ class GeckoLightColorController:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._transition_task = None
-        self._is_cycling = False
-        self._target_index = None
-        self._cancel_to_off = False
-        self._stop_requested = False
+        self._active_run = None
         self._signal_event.set()
 
         if was_interrupted or self._dirty_persist:
@@ -514,21 +577,36 @@ class GeckoLightColorController:
         """Handle live push updates from geckolib when the light relay changes."""
         if self._light is None:
             return
+        now = self._clock()
         new_is_on = bool(self._light.is_on)
         prev_is_on = self._last_known_is_on
         self._last_known_is_on = new_is_on
+
+        if prev_is_on is not None and new_is_on is not prev_is_on:
+            self._relay_change_count += 1
+            if new_is_on:
+                self._last_relay_on_at = now
+                self._pending_direct_on = False
+            else:
+                self._last_relay_off_at = now
+                self._pending_direct_off = False
+        elif new_is_on:
+            self._pending_direct_on = False
+        else:
+            self._pending_direct_off = False
+
         if (
             self._awaiting_state is not None
             and self._awaiting_confirmed_at is None
             and new_is_on is self._awaiting_state
         ):
-            self._awaiting_confirmed_at = self._clock()
+            self._awaiting_confirmed_at = now
+            self._awaiting_confirmed_seq = self._relay_change_count
         self._signal_event.set()
 
-        if self._is_cycling:
+        if self.is_cycling:
             return
 
-        now = self._clock()
         if prev_is_on is True and new_is_on is False:
             self._last_turned_off_at = now
         elif prev_is_on is False and new_is_on is True:
@@ -562,7 +640,12 @@ class GeckoLightColorController:
         """Schedule asynchronous persistence from a synchronous callback."""
         if self._on_persist is None:
             return
-        task = asyncio.create_task(self._async_save())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._dirty_persist = True
+            return
+        task = loop.create_task(self._async_save())
         self._pending_saves.add(task)
         task.add_done_callback(self._pending_saves.discard)
 
@@ -595,6 +678,11 @@ class GeckoLightColorController:
         self._command_gen += 1
         return self._command_gen
 
+    def _next_sync_generation(self) -> int:
+        """Increment and return the calibration generation counter."""
+        self._sync_gen += 1
+        return self._sync_gen
+
     def _has_active_transition(self) -> bool:
         """Return True if a transition task is currently running."""
         return self._transition_task is not None and not self._transition_task.done()
@@ -619,12 +707,14 @@ class GeckoLightColorController:
         my_gen = self._next_generation()
 
         # If a transition is running and not winding down, retarget in place.
+        active = self._active_run
         if (
-            self._has_active_transition()
-            and not self._cancel_to_off
-            and not self._stop_requested
+            active is not None
+            and self._has_active_transition()
+            and not active.cancel_to_off
+            and not active.stop_requested
         ):
-            self._target_index = target_idx
+            active.target_index = target_idx
             self._signal_event.set()
             self._notify_listeners()
             return
@@ -636,24 +726,35 @@ class GeckoLightColorController:
                 return
 
         if self.is_on and self._current_index == target_idx:
-            self._target_index = None
+            if self._pending_direct_off:
+                self._pending_direct_on = True
+                self._pending_direct_off = False
+                try:
+                    await self._light.async_turn_on()
+                except Exception:
+                    self._pending_direct_on = False
+                    raise
             self._notify_listeners()
             return
 
-        self._cancel_to_off = False
-        self._stop_requested = False
-        self._target_index = target_idx
-        self._transition_task = asyncio.create_task(self._async_run_transition())
+        self._pending_direct_on = False
+        self._pending_direct_off = False
+        run = _TransitionRun(target_index=target_idx)
+        self._active_run = run
+        self._notify_listeners()
+        self._transition_task = asyncio.create_task(self._async_run_transition(run))
 
     async def async_step_next(self) -> None:
         """Advance to the next color in the sequence (or +1 beyond active target)."""
+        active = self._active_run
         base_idx = (
-            self._target_index
+            active.target_index
             if (
-                self._has_active_transition()
-                and not self._cancel_to_off
-                and not self._stop_requested
-                and self._target_index is not None
+                active is not None
+                and self._has_active_transition()
+                and not active.cancel_to_off
+                and not active.stop_requested
+                and active.target_index is not None
             )
             else self._current_index
         )
@@ -666,11 +767,13 @@ class GeckoLightColorController:
             return
 
         my_gen = self._next_generation()
+        active = self._active_run
 
         if (
-            self._has_active_transition()
-            and not self._cancel_to_off
-            and not self._stop_requested
+            active is not None
+            and self._has_active_transition()
+            and not active.cancel_to_off
+            and not active.stop_requested
         ):
             return
 
@@ -679,8 +782,14 @@ class GeckoLightColorController:
             if self._command_gen != my_gen or self._light is None:
                 return
 
-        if not self.is_on:
-            await self._light.async_turn_on()
+        if not self.is_on or self._pending_direct_off:
+            self._pending_direct_on = True
+            self._pending_direct_off = False
+            try:
+                await self._light.async_turn_on()
+            except Exception:
+                self._pending_direct_on = False
+                raise
 
     async def async_turn_off(self) -> None:
         """Stop any active color cycling and turn the light off."""
@@ -688,18 +797,25 @@ class GeckoLightColorController:
             return
 
         my_gen = self._next_generation()
-        self._cancel_to_off = True
-        self._target_index = None
-        self._signal_event.set()
+        active = self._active_run
+        if active is not None:
+            active.cancel_to_off = True
+            active.target_index = None
+            self._signal_event.set()
 
         if self._has_active_transition():
             await self._async_wait_transition_exit()
             if self._command_gen != my_gen or self._light is None:
                 return
 
-        self._cancel_to_off = False
-        if self.is_on:
-            await self._light.async_turn_off()
+        if self.is_on or self._pending_direct_on:
+            self._pending_direct_off = True
+            self._pending_direct_on = False
+            try:
+                await self._light.async_turn_off()
+            except Exception:
+                self._pending_direct_off = False
+                raise
 
     async def async_sync_color(self, color: str) -> None:
         """Calibrate the tracked color position without toggling the spa light."""
@@ -708,72 +824,146 @@ class GeckoLightColorController:
             msg = f"Unknown color '{color}'; valid colors are {self.colors}"
             raise ValueError(msg)
 
-        my_gen = self._next_generation()
-        self._stop_requested = True
-        self._target_index = None
-        self._signal_event.set()
+        my_sync_gen = self._next_sync_generation()
+        active = self._active_run
+        if active is not None:
+            active.stop_requested = True
+            active.target_index = None
+            self._signal_event.set()
 
         if self._has_active_transition():
             await self._async_wait_transition_exit()
-            if self._command_gen != my_gen:
+            if self._sync_gen != my_sync_gen:
                 return
 
         self._current_index = synced_idx
-        self._sync_uncertain = False
-        self._sync_reason = None
-        self._stop_requested = False
+        if active is None or not active.failed_wind_down:
+            self._sync_uncertain = False
+            self._sync_reason = None
         await self._async_save()
         self._notify_listeners()
 
-    async def _async_run_transition(self) -> None:
+    async def _async_run_transition(self, run: _TransitionRun) -> None:
         """Run the state-confirmed click-cycling loop until target is reached."""
-        self._is_cycling = True
-        self._notify_listeners()
         try:
-            if not await self._async_ensure_on_for_transition():
+            ok, on_confirmed_seq = await self._async_ensure_on_for_transition(run)
+            if not ok:
                 return
 
             while (
-                not self._cancel_to_off
-                and not self._stop_requested
-                and self._target_index is not None
-                and self._current_index != self._target_index
+                not run.cancel_to_off
+                and not run.stop_requested
+                and run.target_index is not None
+                and self._current_index != run.target_index
             ):
-                if not await self._async_wait_post_on_settle():
+                if not await self._async_wait_post_on_settle(run, on_confirmed_seq):
                     return
-                if not await self._async_execute_single_step():
+                ok, on_confirmed_seq = await self._async_execute_single_step(run)
+                if not ok:
                     return
         finally:
-            self._is_cycling = False
-            self._target_index = None
+            if self._active_run is run:
+                self._active_run = None
             self._notify_listeners()
 
-    async def _async_ensure_on_for_transition(self) -> bool:
-        """Ensure the light is ON before starting color steps."""
-        if self._light is None:
-            return False
-        if self._light.is_on:
-            return True
+    async def _async_wait_off_dead_zone(
+        self, run: _TransitionRun
+    ) -> tuple[bool, int | None, bool]:
+        """
+        Wait until step_off_delay has elapsed after a very recent turn-off.
 
-        confirmed, on_at = await self._async_set_light_state_confirmed(
-            desired_on=True,
+        Returns (should_continue, confirmed_seq_if_already_on, already_on).
+        """
+        if self._last_turned_off_at is None:
+            return True, None, False
+        remaining_off = self._config.step_off_delay - (
+            self._clock() - self._last_turned_off_at
+        )
+        if remaining_off <= 0:
+            return True, None, False
+
+        outcome = await self._async_wait_stable(
+            run,
+            remaining_off,
+            expected_on=False,
+            expected_seq=self._relay_change_count,
+            stop_when_target_reached=False,
             cancel_on_stop=True,
             cancel_on_off=True,
         )
-        if self._cancel_to_off or self._stop_requested or self._light is None:
-            return False
-        if not confirmed or on_at is None:
+        if outcome in (_WaitOutcome.CANCELLED, _WaitOutcome.DETACHED):
+            return False, None, False
+        if outcome == _WaitOutcome.EXTERNAL_CHANGE:
+            if self.is_on:
+                on_at = self._last_relay_on_at or self._clock()
+                self._last_turned_on_at = on_at
+                if self._handle_turn_on_after_off(on_at):
+                    await self._async_save()
+                    self._notify_listeners()
+                return True, self._relay_change_count, True
+            await self._async_mark_uncertain(
+                "External light toggle detected before color step"
+            )
+            return False, None, False
+        return True, None, False
+
+    async def _async_ensure_on_for_transition(
+        self, run: _TransitionRun
+    ) -> tuple[bool, int | None]:
+        """Ensure the light is ON before starting color steps."""
+        if self._light is None:
+            return False, None
+        if self._light.is_on:
+            return True, None
+
+        should_continue, ext_seq, already_on = await self._async_wait_off_dead_zone(run)
+        if not should_continue or already_on:
+            return already_on, ext_seq
+
+        result = await self._async_set_light_state_confirmed(
+            run,
+            desired_on=True,
+            cancel_on_stop=False,
+            cancel_on_off=False,
+            abort_before_first_send_on_stop=True,
+            abort_before_first_send_on_off=True,
+            skip_retries_on_stop=True,
+            skip_retries_on_off=True,
+        )
+        if self._light is None:
+            return False, None
+        if result.confirmed and result.confirmed_at is not None:
+            self._last_turned_on_at = result.confirmed_at
+            if self._handle_turn_on_after_off(result.confirmed_at):
+                await self._async_save()
+                self._notify_listeners()
+            ok = not (run.cancel_to_off or run.stop_requested)
+            return ok, (result.confirmed_seq if ok else None)
+
+        if not run.cancel_to_off and not run.stop_requested:
             await self._async_mark_uncertain("Turn-on command not confirmed by spa")
+        return False, None
+
+    async def _async_wait_post_on_settle(
+        self, run: _TransitionRun, on_confirmed_seq: int | None
+    ) -> bool:
+        """Wait for the configured ON settle delay before starting the next step."""
+        if not self.is_on:
+            self._last_turned_off_at = self._last_relay_off_at or self._clock()
+            _LOGGER.info(
+                "Light %s turned off externally during cycling; stopping",
+                self.light_id,
+            )
+            return False
+        if (
+            on_confirmed_seq is not None
+            and self._relay_change_count != on_confirmed_seq
+        ):
+            await self._async_mark_uncertain(
+                "External light toggle detected during color step"
+            )
             return False
 
-        self._last_turned_on_at = on_at
-        if self._handle_turn_on_after_off(on_at):
-            await self._async_save()
-            self._notify_listeners()
-        return True
-
-    async def _async_wait_post_on_settle(self) -> bool:
-        """Wait for the configured ON settle delay before starting the next step."""
         if self._last_turned_on_at is None:
             return True
         remaining = self._config.step_on_delay - (
@@ -782,145 +972,273 @@ class GeckoLightColorController:
         if remaining <= 0:
             return True
 
+        expected_seq = (
+            on_confirmed_seq
+            if on_confirmed_seq is not None
+            else self._relay_change_count
+        )
         outcome = await self._async_wait_stable(
+            run,
             remaining,
             expected_on=True,
+            expected_seq=expected_seq,
             stop_when_target_reached=True,
             cancel_on_stop=True,
             cancel_on_off=True,
         )
         if outcome == _WaitOutcome.EXTERNAL_CHANGE:
-            self._last_turned_off_at = self._clock()
-            _LOGGER.info(
-                "Light %s turned off externally during cycling; stopping",
-                self.light_id,
-            )
+            if not self.is_on:
+                self._last_turned_off_at = self._last_relay_off_at or self._clock()
+                _LOGGER.info(
+                    "Light %s turned off externally during cycling; stopping",
+                    self.light_id,
+                )
+            else:
+                await self._async_mark_uncertain(
+                    "External light toggle detected during color step"
+                )
             return False
         return outcome == _WaitOutcome.COMPLETED
 
-    async def _async_execute_single_step(self) -> bool:
+    async def _async_execute_single_step(
+        self, run: _TransitionRun
+    ) -> tuple[bool, int | None]:
         """Execute one atomic OFF -> delay -> ON color advance pulse."""
-        off_at = await self._async_step_off_phase()
-        if off_at is None:
-            return False
-        return await self._async_step_on_phase(off_at)
+        step_off = await self._async_step_off_phase(run)
+        if step_off is None:
+            return False, None
+        return await self._async_step_on_phase(run, step_off)
 
-    async def _async_step_off_phase(self) -> float | None:
+    async def _async_step_off_phase(self, run: _TransitionRun) -> _StepOffResult | None:
         """Turn the light OFF, confirm, and hold for step_off_delay."""
-        off_confirmed, off_at = await self._async_set_light_state_confirmed(
-            desired_on=False,
-            cancel_on_stop=False,
-            cancel_on_off=True,
-            abort_before_first_send_on_stop=True,
-            skip_retries_on_stop=True,
-        )
         if self._light is None:
             return None
-        if self._cancel_to_off:
-            if off_confirmed and off_at is not None:
-                self._last_turned_off_at = off_at
+        if not self.is_on:
+            self._last_turned_off_at = self._last_relay_off_at or self._clock()
+            _LOGGER.info(
+                "Light %s turned off externally before color step; stopping",
+                self.light_id,
+            )
             return None
-        if not off_confirmed or off_at is None:
-            if self._stop_requested and self.is_on:
-                return None
-            await self._async_mark_uncertain("Turn-off command not confirmed by spa")
+
+        result = await self._async_set_light_state_confirmed(
+            run,
+            desired_on=False,
+            cancel_on_stop=False,
+            cancel_on_off=False,
+            abort_before_first_send_on_stop=True,
+            abort_before_first_send_on_off=True,
+            skip_retries_on_stop=True,
+            skip_retries_on_off=True,
+        )
+        if self._light is None or run.cancel_to_off:
+            if (
+                run.cancel_to_off
+                and result.confirmed
+                and result.confirmed_at is not None
+            ):
+                self._last_turned_off_at = result.confirmed_at
+            return None
+        if (
+            not result.confirmed
+            or result.first_sent_at is None
+            or result.confirmed_at is None
+            or result.confirmed_seq is None
+        ):
+            if not (run.stop_requested and self.is_on):
+                await self._async_mark_uncertain(
+                    "Turn-off command not confirmed by spa"
+                )
             return None
 
         # If turn_off() was requested, stop immediately leaving the light OFF.
         # If sync_color() was requested, finish turning back ON so the light stays ON.
         wait_outcome = await self._async_wait_stable(
+            run,
             self._config.step_off_delay,
             expected_on=False,
+            expected_seq=result.confirmed_seq,
             stop_when_target_reached=False,
             cancel_on_stop=False,
             cancel_on_off=True,
         )
         if wait_outcome != _WaitOutcome.COMPLETED:
             if wait_outcome == _WaitOutcome.CANCELLED:
-                self._last_turned_off_at = off_at
+                self._last_turned_off_at = result.confirmed_at
             elif wait_outcome == _WaitOutcome.EXTERNAL_CHANGE:
+                if run.stop_requested:
+                    run.failed_wind_down = True
                 await self._async_mark_uncertain(
                     "Light turned back on externally during color step"
                 )
             return None
-        return off_at
+        return _StepOffResult(
+            first_sent_at=result.first_sent_at,
+            confirmed_at=result.confirmed_at,
+            confirmed_seq=result.confirmed_seq,
+        )
 
-    async def _async_step_on_phase(self, off_at: float) -> bool:
+    async def _async_handle_post_step_change(self) -> None:
+        """Handle an external relay event arriving right on top of ON confirmation."""
+        if not self.is_on:
+            self._last_turned_off_at = self._last_relay_off_at or self._clock()
+            _LOGGER.info(
+                "Light %s turned off externally right after step; stopping",
+                self.light_id,
+            )
+            return
+        await self._async_mark_uncertain(
+            "External light toggle detected during color step"
+        )
+
+    async def _async_step_on_phase(
+        self, run: _TransitionRun, step_off: _StepOffResult
+    ) -> tuple[bool, int | None]:
         """Turn the light back ON, confirm, verify pulse duration, and advance."""
-        on_confirmed, on_at = await self._async_set_light_state_confirmed(
+        if (
+            self._light is None
+            or self.is_on
+            or (self._relay_change_count != step_off.confirmed_seq)
+        ):
+            if self._light is not None:
+                if run.stop_requested:
+                    run.failed_wind_down = True
+                await self._async_mark_uncertain(
+                    "Light turned back on externally during color step"
+                )
+            return False, None
+
+        result = await self._async_set_light_state_confirmed(
+            run,
             desired_on=True,
             cancel_on_stop=False,
             cancel_on_off=False,
             skip_retries_on_off=True,
         )
         if self._light is None:
-            return False
-        if not on_confirmed or on_at is None:
-            self._last_turned_off_at = off_at
+            return False, None
+        if (
+            not result.confirmed
+            or result.confirmed_at is None
+            or result.confirmed_seq is None
+        ):
+            self._last_turned_off_at = step_off.confirmed_at
+            if run.stop_requested:
+                run.failed_wind_down = True
             await self._async_mark_uncertain("Turn-on command not confirmed by spa")
-            return False
+            return False, None
 
-        off_duration = on_at - off_at
-        self._last_turned_on_at = on_at
-        if off_duration > self._config.cycle_window:
+        # Check worst-case physical OFF duration from when turn_off was first
+        # sent to when turn_on was confirmed, so delayed OFF confirmations
+        # cannot hide a pulse that actually exceeded cycle_window.
+        max_off_duration = result.confirmed_at - step_off.first_sent_at
+        confirmed_off_duration = result.confirmed_at - step_off.confirmed_at
+        self._last_turned_on_at = result.confirmed_at
+        if max_off_duration > self._config.cycle_window:
+            if run.stop_requested:
+                run.failed_wind_down = True
             await self._async_mark_uncertain(
-                f"Off pulse took {off_duration:.1f}s "
+                f"Off pulse took up to {max_off_duration:.1f}s "
                 f"(exceeded {self._config.cycle_window:.1f}s cycle window)"
             )
-            return False
+            return False, None
 
         self._current_index = (self._current_index + 1) % len(self._config.colors)
         _LOGGER.debug(
-            "Light %s stepped to %s (off pulse %.2fs)",
+            "Light %s stepped to %s (off pulse %.2fs, max %.2fs)",
             self.light_id,
             self.current_color,
-            off_duration,
+            confirmed_off_duration,
+            max_off_duration,
         )
         await self._async_save()
         self._notify_listeners()
-        return True
+
+        if self._relay_change_count != result.confirmed_seq:
+            await self._async_handle_post_step_change()
+            return False, None
+        return True, result.confirmed_seq
+
+    def _check_awaiting_confirmed(
+        self, *, desired_on: bool
+    ) -> tuple[float, int] | None:
+        """Return (confirmed_at, confirmed_seq) if desired_on is already confirmed."""
+        if (
+            self._awaiting_confirmed_at is not None
+            and self._awaiting_confirmed_seq is not None
+        ):
+            return self._awaiting_confirmed_at, self._awaiting_confirmed_seq
+        if self._light is not None and bool(self._light.is_on) is desired_on:
+            return self._clock(), self._relay_change_count
+        return None
 
     async def _async_set_light_state_confirmed(  # noqa: PLR0911, PLR0912, PLR0913
         self,
+        run: _TransitionRun,
         *,
         desired_on: bool,
         cancel_on_stop: bool,
         cancel_on_off: bool,
         abort_before_first_send_on_stop: bool = False,
+        abort_before_first_send_on_off: bool = False,
         skip_retries_on_off: bool = False,
         skip_retries_on_stop: bool = False,
-    ) -> tuple[bool, float | None]:
+    ) -> _ConfirmResult:
         """Send turn_on/turn_off with retries until spa confirms desired state."""
         if self._light is None:
-            return False, None
+            return _ConfirmResult(confirmed=False)
         if bool(self._light.is_on) is desired_on:
-            return True, self._clock()
+            now = self._clock()
+            return _ConfirmResult(
+                confirmed=True,
+                first_sent_at=now,
+                confirmed_at=now,
+                confirmed_seq=self._relay_change_count,
+            )
 
         action_name = "on" if desired_on else "off"
         total_attempts = 1 + self._config.max_retries
+        first_sent_at: float | None = None
 
-        for attempt in range(1, total_attempts + 1):
-            if self._light is None:
-                return False, None
-            if cancel_on_off and self._cancel_to_off:
-                return False, None
-            if cancel_on_stop and self._stop_requested:
-                return False, None
-            if (
-                abort_before_first_send_on_stop
-                and attempt == 1
-                and self._stop_requested
-            ):
-                return False, None
-            if skip_retries_on_off and attempt > 1 and self._cancel_to_off:
-                return False, None
-            if skip_retries_on_stop and attempt > 1 and self._stop_requested:
-                return False, None
+        self._awaiting_state = desired_on
+        self._awaiting_confirmed_at = None
+        self._awaiting_confirmed_seq = None
+        try:
+            for attempt in range(1, total_attempts + 1):
+                if self._light is None:
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                already = self._check_awaiting_confirmed(desired_on=desired_on)
+                if already is not None:
+                    return _ConfirmResult(
+                        confirmed=True,
+                        first_sent_at=first_sent_at or already[0],
+                        confirmed_at=already[0],
+                        confirmed_seq=already[1],
+                    )
+                if cancel_on_off and run.cancel_to_off:
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                if cancel_on_stop and run.stop_requested:
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                if (
+                    abort_before_first_send_on_stop
+                    and attempt == 1
+                    and run.stop_requested
+                ):
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                if (
+                    abort_before_first_send_on_off
+                    and attempt == 1
+                    and run.cancel_to_off
+                ):
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                if skip_retries_on_off and attempt > 1 and run.cancel_to_off:
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+                if skip_retries_on_stop and attempt > 1 and run.stop_requested:
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
 
-            self._awaiting_state = desired_on
-            self._awaiting_confirmed_at = None
-            self._signal_event.clear()
-            try:
+                self._signal_event.clear()
+                if first_sent_at is None:
+                    first_sent_at = self._clock()
                 try:
                     if desired_on:
                         await self._light.async_turn_on()
@@ -938,87 +1256,114 @@ class GeckoLightColorController:
                         err,
                     )
                     if attempt < total_attempts and not (
-                        (skip_retries_on_off and self._cancel_to_off)
-                        or (skip_retries_on_stop and self._stop_requested)
+                        (skip_retries_on_off and run.cancel_to_off)
+                        or (skip_retries_on_stop and run.stop_requested)
                     ):
                         await self._async_retry_backoff(
+                            run,
+                            desired_on=desired_on,
                             cancel_on_stop=cancel_on_stop or skip_retries_on_stop,
                             cancel_on_off=cancel_on_off or skip_retries_on_off,
                         )
                     continue
 
-                confirmed, confirmed_at = await self._async_wait_for_state(
+                (
+                    confirmed,
+                    confirmed_at,
+                    confirmed_seq,
+                ) = await self._async_wait_for_state(
+                    run,
                     desired_on=desired_on,
                     max_wait=self._config.command_timeout,
                     cancel_on_stop=cancel_on_stop,
                     cancel_on_off=cancel_on_off,
                 )
-            finally:
-                self._awaiting_state = None
-                self._awaiting_confirmed_at = None
-            if confirmed:
-                return True, confirmed_at
-            if (cancel_on_off and self._cancel_to_off) or (
-                cancel_on_stop and self._stop_requested
-            ):
-                return False, None
-
-            if attempt < total_attempts:
-                if (skip_retries_on_off and self._cancel_to_off) or (
-                    skip_retries_on_stop and self._stop_requested
+                if confirmed:
+                    return _ConfirmResult(
+                        confirmed=True,
+                        first_sent_at=first_sent_at,
+                        confirmed_at=confirmed_at,
+                        confirmed_seq=confirmed_seq,
+                    )
+                if (cancel_on_off and run.cancel_to_off) or (
+                    cancel_on_stop and run.stop_requested
                 ):
-                    return False, None
-                _LOGGER.warning(
-                    "Light %s turn_%s not confirmed within %.1fs "
-                    "(attempt %d/%d); retrying",
-                    self.light_id,
-                    action_name,
-                    self._config.command_timeout,
-                    attempt,
-                    total_attempts,
-                )
-                await self._async_retry_backoff(
-                    cancel_on_stop=cancel_on_stop or skip_retries_on_stop,
-                    cancel_on_off=cancel_on_off or skip_retries_on_off,
-                )
+                    return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
 
-        return False, None
+                if attempt < total_attempts:
+                    if (skip_retries_on_off and run.cancel_to_off) or (
+                        skip_retries_on_stop and run.stop_requested
+                    ):
+                        return _ConfirmResult(
+                            confirmed=False, first_sent_at=first_sent_at
+                        )
+                    _LOGGER.warning(
+                        "Light %s turn_%s not confirmed within %.1fs "
+                        "(attempt %d/%d); retrying",
+                        self.light_id,
+                        action_name,
+                        self._config.command_timeout,
+                        attempt,
+                        total_attempts,
+                    )
+                    await self._async_retry_backoff(
+                        run,
+                        desired_on=desired_on,
+                        cancel_on_stop=cancel_on_stop or skip_retries_on_stop,
+                        cancel_on_off=cancel_on_off or skip_retries_on_off,
+                    )
+
+            already = self._check_awaiting_confirmed(desired_on=desired_on)
+            if already is not None:
+                return _ConfirmResult(
+                    confirmed=True,
+                    first_sent_at=first_sent_at or already[0],
+                    confirmed_at=already[0],
+                    confirmed_seq=already[1],
+                )
+            return _ConfirmResult(confirmed=False, first_sent_at=first_sent_at)
+        finally:
+            self._awaiting_state = None
+            self._awaiting_confirmed_at = None
+            self._awaiting_confirmed_seq = None
 
     async def _async_wait_for_state(
         self,
+        run: _TransitionRun,
         *,
         desired_on: bool,
         max_wait: float,
         cancel_on_stop: bool,
         cancel_on_off: bool,
-    ) -> tuple[bool, float | None]:
+    ) -> tuple[bool, float | None, int | None]:
         """Wait up to max_wait for the backend light to report desired_on."""
         deadline = self._clock() + max_wait
         while True:
             self._signal_event.clear()
             if self._light is None:
-                return False, None
-            if self._awaiting_confirmed_at is not None:
-                return True, self._awaiting_confirmed_at
-            if bool(self._light.is_on) is desired_on:
-                return True, self._clock()
-            if (cancel_on_off and self._cancel_to_off) or (
-                cancel_on_stop and self._stop_requested
+                return False, None, None
+            already = self._check_awaiting_confirmed(desired_on=desired_on)
+            if already is not None:
+                return True, already[0], already[1]
+            if (cancel_on_off and run.cancel_to_off) or (
+                cancel_on_stop and run.stop_requested
             ):
-                return False, None
+                return False, None, None
             remaining = deadline - self._clock()
             if remaining <= 0:
-                return False, None
+                return False, None, None
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._signal_event.wait(), timeout=remaining)
 
     async def _async_retry_backoff(
         self,
+        run: _TransitionRun,
         *,
+        desired_on: bool,
         cancel_on_stop: bool,
         cancel_on_off: bool,
     ) -> None:
-        """Wait briefly between command retry attempts."""
+        """Wait briefly between retry attempts, waking early on late confirmation."""
         if self._config.retry_backoff <= 0:
             return
         deadline = self._clock() + self._config.retry_backoff
@@ -1026,8 +1371,10 @@ class GeckoLightColorController:
             self._signal_event.clear()
             if self._light is None:
                 return
-            if (cancel_on_off and self._cancel_to_off) or (
-                cancel_on_stop and self._stop_requested
+            if self._check_awaiting_confirmed(desired_on=desired_on) is not None:
+                return
+            if (cancel_on_off and run.cancel_to_off) or (
+                cancel_on_stop and run.stop_requested
             ):
                 return
             remaining = deadline - self._clock()
@@ -1036,11 +1383,13 @@ class GeckoLightColorController:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._signal_event.wait(), timeout=remaining)
 
-    async def _async_wait_stable(
+    async def _async_wait_stable(  # noqa: PLR0913
         self,
+        run: _TransitionRun,
         duration: float,
         *,
         expected_on: bool,
+        expected_seq: int,
         stop_when_target_reached: bool,
         cancel_on_stop: bool,
         cancel_on_off: bool,
@@ -1051,16 +1400,19 @@ class GeckoLightColorController:
             self._signal_event.clear()
             if self._light is None:
                 return _WaitOutcome.DETACHED
-            if (cancel_on_off and self._cancel_to_off) or (
-                cancel_on_stop and self._stop_requested
+            if (cancel_on_off and run.cancel_to_off) or (
+                cancel_on_stop and run.stop_requested
             ):
                 return _WaitOutcome.CANCELLED
-            if bool(self._light.is_on) is not expected_on:
+            if (
+                bool(self._light.is_on) is not expected_on
+                or self._relay_change_count != expected_seq
+            ):
                 return _WaitOutcome.EXTERNAL_CHANGE
             if (
                 stop_when_target_reached
-                and self._target_index is not None
-                and self._current_index == self._target_index
+                and run.target_index is not None
+                and self._current_index == run.target_index
             ):
                 return _WaitOutcome.TARGET_REACHED
             remaining = deadline - self._clock()

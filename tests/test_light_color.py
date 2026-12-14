@@ -280,6 +280,31 @@ class TestSequenceAndConfig(unittest.TestCase):
         assert clamped.cycle_window > clamped.step_off_delay
         assert clamped.max_retries == 0
 
+    def test_config_corrupted_non_iterable_nan_and_default_retry_budget(self) -> None:
+        """Corrupted non-iterable/NaN/bool options fall back; defaults fit retries."""
+        corrupted = LightColorCycleConfig.from_options(
+            {
+                OPT_LIGHT_COLOR_SEQUENCE: 12345,
+                OPT_LIGHT_STEP_OFF_DELAY: float("nan"),
+                OPT_LIGHT_STEP_ON_DELAY: float("inf"),
+                OPT_LIGHT_COMMAND_TIMEOUT: True,
+                OPT_LIGHT_CYCLE_WINDOW: float("-inf"),
+                OPT_LIGHT_MAX_RETRIES: True,
+            }
+        )
+        assert corrupted.colors == DEFAULT_LIGHT_COLOR_SEQUENCE
+        assert corrupted.step_off_delay == 1.0
+        assert corrupted.step_on_delay == 1.0
+        assert corrupted.command_timeout == 2.0
+        assert corrupted.cycle_window == 4.0
+        assert corrupted.max_retries == 2
+
+        defaults = LightColorCycleConfig()
+        assert (
+            defaults.step_off_delay + defaults.command_timeout + defaults.retry_backoff
+            < defaults.cycle_window
+        )
+
 
 class TestGeckoLightColorController(unittest.IsolatedAsyncioTestCase):
     """Async behavioral tests covering state machine, retries, and edge cases."""
@@ -804,6 +829,353 @@ class TestGeckoLightColorController(unittest.IsolatedAsyncioTestCase):
         assert (t_second_done - t_first_done) >= 0.07
         assert ctrl.current_color == "Cyan"
         assert light.physical_color == "Cyan"
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_turn_off_while_ensure_on_in_flight_leaves_light_off(self) -> None:
+        """Calling turn_off while initial ensure_on turn_on is in flight leaves OFF."""
+        cfg = _fast_config()
+        light = SimulatedSpaLight(
+            cfg.colors, initial_on=False, initial_color_index=0, ack_delay=0.04
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_select_color("Green")
+        await asyncio.sleep(0.01)  # turn_on UDP packet is in flight, is_on still False
+        await ctrl.async_turn_off()
+        await light.flush()
+
+        assert light.is_on is False
+        assert ctrl.is_cycling is False
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_superseded_turn_off_and_sync_color_no_sticky_flags(self) -> None:
+        """Superseded turn_off/sync_color leave no sticky flags and preserve sync."""
+        cfg = _fast_config(step_off_delay=0.08)
+        light = SimulatedSpaLight(cfg.colors, initial_on=True, initial_color_index=0)
+        ctrl, _ = self._make_controller(cfg, light)
+
+        # turn_off superseded by turn_on
+        await ctrl.async_select_color("Red")
+        await _wait_relay_state(light, desired_on=False)
+        t_off = asyncio.create_task(ctrl.async_turn_off())
+        await asyncio.sleep(0)
+        await ctrl.async_turn_on()
+        await t_off
+        await light.flush()
+        assert ctrl._active_run is None
+        assert ctrl.is_cycling is False
+        assert light.is_on is True
+
+        # sync_color superseded by turn_on still applies calibration
+        await ctrl.async_select_color("Red")
+        await _wait_relay_state(light, desired_on=False)
+        t_sync = asyncio.create_task(ctrl.async_sync_color("Yellow"))
+        await asyncio.sleep(0)
+        await ctrl.async_turn_on()
+        await t_sync
+        await light.flush()
+        assert ctrl._active_run is None
+        assert ctrl.current_color == "Yellow"
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_external_bounce_during_off_and_on_delays_flagged_uncertain(
+        self,
+    ) -> None:
+        """Same-tick external ON->OFF or OFF->ON bounces are detected as uncertain."""
+        cfg = _fast_config(step_off_delay=0.12, step_on_delay=0.12)
+        light = SimulatedSpaLight(cfg.colors, initial_on=True, initial_color_index=0)
+        ctrl, _ = self._make_controller(cfg, light)
+
+        # Bounce ON->OFF during step_off_delay
+        await ctrl.async_select_color("Green")
+        await _wait_relay_state(light, desired_on=False)
+        await asyncio.sleep(0.02)
+        light.set_external_state(new_state=True)
+        light.set_external_state(new_state=False)
+        await _wait_idle(ctrl)
+        assert ctrl.is_sync_uncertain is True
+
+        # Bounce OFF->ON during step_on_delay
+        await ctrl.async_sync_color("White")
+        light.physical_index = 0
+        light.set_external_state(new_state=True)
+        reached_blue = asyncio.Event()
+        unsub = ctrl.add_listener(
+            lambda: reached_blue.set() if ctrl.current_color == "Blue" else None
+        )
+        await ctrl.async_select_color("Green")
+        await asyncio.wait_for(reached_blue.wait(), timeout=2.0)
+        unsub()
+        light.set_external_state(new_state=False)
+        light.set_external_state(new_state=True)
+        await _wait_idle(ctrl)
+        assert ctrl.is_sync_uncertain is True
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_external_turn_off_before_step_and_after_final_on(self) -> None:
+        """External turn-off before step stops; after final ON keeps rapid tracking."""
+        cfg = _fast_config(step_off_delay=0.04, step_on_delay=0.03)
+        light = SimulatedSpaLight(cfg.colors, initial_on=True, initial_color_index=0)
+        ctrl, _ = self._make_controller(cfg, light)
+
+        # Turn off externally right between ensure_on and step_off_phase
+        orig_ensure = ctrl._async_ensure_on_for_transition
+
+        async def _ensure_then_external_off(run: Any) -> tuple[bool, int | None]:
+            res = await orig_ensure(run)
+            light.set_external_state(new_state=False)
+            return res
+
+        ctrl._async_ensure_on_for_transition = _ensure_then_external_off  # type: ignore[method-assign]
+        await ctrl.async_select_color("Green")
+        await _wait_idle(ctrl)
+        assert light.is_on is False
+        assert ctrl.is_sync_uncertain is False
+        await ctrl.async_detach()
+        await light.flush()
+
+        # Same-tick external OFF right after final ON confirmation preserves tracking
+        light2 = SimulatedSpaLight(
+            cfg.colors, initial_on=True, initial_color_index=0, ack_delay=0.0
+        )
+        ctrl2, _ = self._make_controller(cfg, light2)
+        fired = False
+
+        def _ext_off_on_final_on(_s: Any, old: Any, new: Any) -> None:
+            nonlocal fired
+            if not fired and old is False and new is True:
+                fired = True
+                light2.set_external_state(new_state=False)
+
+        light2.watch(_ext_off_on_final_on)
+        await ctrl2.async_select_color("Blue")
+        await _wait_idle(ctrl2)
+        assert light2.is_on is False
+        assert ctrl2._last_turned_off_at is not None
+
+        # Rapid external ON within cycle_window advances both physical & tracked
+        await asyncio.sleep(0.03)
+        light2.set_external_state(new_state=True)
+        await asyncio.sleep(0.01)
+        assert ctrl2.current_color == "Cyan"
+        assert light2.physical_color == "Cyan"
+
+        await ctrl2.async_detach()
+        await light2.flush()
+
+    async def test_slow_turn_off_statp_confirmation_flags_overlong_pulse(self) -> None:
+        """Delayed STATP OFF confirmation causing pulse > cycle_window flags sync."""
+        cfg = _fast_config(
+            step_off_delay=0.05,
+            command_timeout=0.15,
+            cycle_window=0.10,
+            max_retries=1,
+        )
+        light = SimulatedSpaLight(
+            cfg.colors,
+            initial_on=True,
+            initial_color_index=0,
+            ack_delay=0.005,
+            hw_min_off=0.01,
+            hw_cycle_window=0.10,
+        )
+        orig_off = light.async_turn_off
+
+        async def _delayed_statp_off() -> None:
+            light.turn_off_calls += 1
+            if light.turn_off_calls == 1:
+
+                async def _deliver() -> None:
+                    await asyncio.sleep(0.005)
+                    # Relay physically turns off early
+                    light._is_on = False
+                    light._last_off_at = asyncio.get_running_loop().time()
+                    # Push notification to HA is delayed by 0.08s
+                    await asyncio.sleep(0.08)
+                    old_state = True
+                    new_state = False
+                    for obs in list(light.observers):
+                        obs(light, old_state, new_state)
+
+                task = asyncio.create_task(_deliver())
+                light._bg_tasks.add(task)
+                task.add_done_callback(light._bg_tasks.discard)
+                return
+            await orig_off()
+
+        light.async_turn_off = _delayed_statp_off  # type: ignore[method-assign]
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_select_color("Green")
+        await _wait_idle(ctrl)
+
+        assert light.turn_off_calls == 1
+        assert ctrl.is_sync_uncertain is True
+        assert ctrl.sync_reason is not None
+        assert "exceeded" in ctrl.sync_reason
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_late_ack_during_retry_backoff_avoids_duplicate_command(self) -> None:
+        """A delayed ACK arriving during retry_backoff cancels the duplicate retry."""
+        cfg = _fast_config(
+            step_off_delay=0.03,
+            command_timeout=0.04,
+            retry_backoff=0.08,
+            cycle_window=0.4,
+            max_retries=2,
+        )
+        light = SimulatedSpaLight(
+            cfg.colors, initial_on=True, initial_color_index=0, hw_cycle_window=0.4
+        )
+        light.off_delays[1] = 0.06  # Arrives mid-backoff (0.04..0.12)
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_select_color("Blue")
+        await _wait_idle(ctrl)
+
+        assert light.turn_off_calls == 1
+        assert ctrl.current_color == "Blue"
+        assert light.physical_color == "Blue"
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_direct_turn_on_then_immediate_turn_off_and_reverse(self) -> None:
+        """Back-to-back direct commands before ACK do not drop the newer command."""
+        cfg = _fast_config()
+        light = SimulatedSpaLight(
+            cfg.colors, initial_on=False, initial_color_index=0, ack_delay=0.04
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_turn_on()
+        await asyncio.sleep(0.005)
+        await ctrl.async_turn_off()
+        await light.flush()
+        assert light.is_on is False
+
+        # Direct turn_off followed immediately by select_color(current) keeps ON
+        await ctrl.async_turn_on()
+        await light.flush()
+        assert light.is_on is True
+        await ctrl.async_turn_off()
+        await asyncio.sleep(0.005)
+        await ctrl.async_select_color(ctrl.current_color)
+        await light.flush()
+        assert light.is_on is True
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_select_color_immediately_sets_cycling_status(self) -> None:
+        """is_cycling and sync_status update synchronously upon select_color return."""
+        cfg = _fast_config()
+        light = SimulatedSpaLight(cfg.colors, initial_on=True, initial_color_index=0)
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_select_color("Green")
+        assert ctrl.is_cycling is True
+        assert ctrl.sync_status == LightColorSyncStatus.CYCLING
+        assert ctrl.target_color == "Green"
+
+        await _wait_idle(ctrl)
+        assert ctrl.is_cycling is False
+        assert ctrl.sync_status == LightColorSyncStatus.SYNCED
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_sync_color_mid_off_pulse_preserves_uncertain_if_turn_on_fails(
+        self,
+    ) -> None:
+        """Failed wind-down turn_on during sync_color keeps sync_uncertain True."""
+        cfg = _fast_config(step_off_delay=0.08, command_timeout=0.04, max_retries=1)
+        light = SimulatedSpaLight(cfg.colors, initial_on=True, initial_color_index=0)
+        light.drop_on_attempts = {1, 2}
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_select_color("Red")
+        await _wait_relay_state(light, desired_on=False)
+        await ctrl.async_sync_color("Green")
+        await light.flush()
+
+        assert light.is_on is False
+        assert ctrl.current_color == "Green"
+        assert ctrl.is_sync_uncertain is True
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_select_color_right_after_turn_off_waits_past_dead_zone(self) -> None:
+        """Selecting a color moments after turn_off waits step_off_delay first."""
+        cfg = _fast_config(
+            step_off_delay=0.08,
+            step_on_delay=0.03,
+            min_external_cycle_off=0.06,
+            cycle_window=0.35,
+        )
+        light = SimulatedSpaLight(
+            cfg.colors,
+            initial_on=True,
+            initial_color_index=0,
+            ack_delay=0.005,
+            hw_min_off=0.01,
+            hw_cycle_window=0.35,
+        )
+        ctrl, _ = self._make_controller(cfg, light)
+
+        await ctrl.async_turn_off()
+        await light.flush()
+        # Only 15ms elapsed (> hw_min_off=10ms, < min_external_cycle_off=60ms)
+        await asyncio.sleep(0.015)
+        await ctrl.async_select_color("Green")
+        await _wait_idle(ctrl)
+
+        assert ctrl.current_color == "Green"
+        assert light.physical_color == "Green"
+        assert ctrl.is_sync_uncertain is False
+
+        await ctrl.async_detach()
+        await light.flush()
+
+    async def test_update_config_persists_uncertainty_and_wakes_transition(
+        self,
+    ) -> None:
+        """update_config persists removed-color uncertainty and stops orphaned runs."""
+        cfg1 = _fast_config(
+            colors=("White", "Blue", "Green", "Red"),
+            step_off_delay=0.08,
+            step_on_delay=0.08,
+        )
+        light = SimulatedSpaLight(cfg1.colors, initial_on=True, initial_color_index=1)
+        ctrl, persisted = self._make_controller(cfg1, light)
+        await ctrl.async_sync_color("Blue")
+        persisted.clear()
+
+        # Removing active color triggers uncertain persistence
+        cfg2 = _fast_config(colors=("Blanc", "Vert", "Rouge"))
+        ctrl.update_config(cfg2)
+        await asyncio.sleep(0.01)
+        assert ctrl.is_sync_uncertain is True
+        assert len(persisted) == 1
+        assert persisted[0][1]["sync_uncertain"] is True
+
+        # Reject invalid <2 color configs
+        with self.assertRaises(ValueError):
+            ctrl.update_config(LightColorCycleConfig(colors=("OnlyOne",)))
 
         await ctrl.async_detach()
         await light.flush()

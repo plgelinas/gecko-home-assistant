@@ -3,6 +3,7 @@
 import logging
 import socket
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 import voluptuous as vol
@@ -211,6 +212,18 @@ class GeckoOptionsFlowHandler(config_entries.OptionsFlow):
         """Manage the options."""
         return await self.async_step_user()
 
+    @staticmethod
+    def _resolve_default_sequence(current: dict[str, Any], *, is_initial: bool) -> str:
+        """Return a displayable color sequence string for the options form."""
+        raw = current.get(OPT_LIGHT_COLOR_SEQUENCE)
+        if isinstance(raw, str):
+            if is_initial and not raw.strip():
+                return format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE)
+            return raw
+        if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+            return format_color_sequence(raw)
+        return format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE)
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -246,15 +259,19 @@ class GeckoOptionsFlowHandler(config_entries.OptionsFlow):
                     )
                     return await self._update_options()
             else:
+                previous_seq = self.options.get(OPT_LIGHT_COLOR_SEQUENCE)
                 self.options.update(user_input)
+                raw_seq = user_input.get(OPT_LIGHT_COLOR_SEQUENCE, "")
+                if not isinstance(raw_seq, str) or not raw_seq.strip():
+                    if isinstance(previous_seq, str) and previous_seq.strip():
+                        self.options[OPT_LIGHT_COLOR_SEQUENCE] = previous_seq
+                    else:
+                        self.options.pop(OPT_LIGHT_COLOR_SEQUENCE, None)
                 return await self._update_options()
 
-        default_sequence = current.get(
-            OPT_LIGHT_COLOR_SEQUENCE,
-            format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE),
+        default_sequence = self._resolve_default_sequence(
+            current, is_initial=user_input is None
         )
-        if not isinstance(default_sequence, str):
-            default_sequence = format_color_sequence(default_sequence)
 
         return self.async_show_form(
             step_id="user",

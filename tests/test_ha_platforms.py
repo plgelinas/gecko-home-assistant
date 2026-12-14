@@ -716,7 +716,7 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
         assert res_ok["data"][lc_mod.OPT_LIGHT_COLOR_SEQUENCE] == "White, Blue, Red"
         assert res_ok["data"]["show_ping"] is True
 
-        # Disabling allows saving even with empty sequence
+        # Disabling with empty sequence preserves previous valid sequence on reopen
         res_disabled = await flow.async_step_user(
             {
                 "show_ping": False,
@@ -724,13 +724,52 @@ class TestHAPlatformsAndOptionsFlow(unittest.IsolatedAsyncioTestCase):
                 lc_mod.OPT_LIGHT_COLOR_SEQUENCE: "",
                 lc_mod.OPT_LIGHT_STEP_OFF_DELAY: 1.0,
                 lc_mod.OPT_LIGHT_STEP_ON_DELAY: 1.0,
-                lc_mod.OPT_LIGHT_COMMAND_TIMEOUT: 3.0,
+                lc_mod.OPT_LIGHT_COMMAND_TIMEOUT: 2.0,
                 lc_mod.OPT_LIGHT_CYCLE_WINDOW: 4.0,
                 lc_mod.OPT_LIGHT_MAX_RETRIES: 2,
             }
         )
         assert res_disabled["type"] == "create_entry"
         assert res_disabled["data"][lc_mod.OPT_LIGHT_COLOR_CYCLE_ENABLED] is False
+        assert res_disabled["data"][lc_mod.OPT_LIGHT_COLOR_SEQUENCE] == (
+            "White, Blue, Red"
+        )
+
+        # Disabling on fresh entry with empty sequence falls back to defaults on reopen
+        fresh_entry = ha_cfg.ConfigEntry(entry_id="entry-fresh", options={})
+        fresh_flow = cfg_mod.GeckoOptionsFlowHandler(fresh_entry)
+        fresh_flow.config_entry = fresh_entry
+        res_fresh_disabled = await fresh_flow.async_step_user(
+            {
+                "show_ping": False,
+                lc_mod.OPT_LIGHT_COLOR_CYCLE_ENABLED: False,
+                lc_mod.OPT_LIGHT_COLOR_SEQUENCE: "",
+                lc_mod.OPT_LIGHT_STEP_OFF_DELAY: 1.0,
+                lc_mod.OPT_LIGHT_STEP_ON_DELAY: 1.0,
+                lc_mod.OPT_LIGHT_COMMAND_TIMEOUT: 2.0,
+                lc_mod.OPT_LIGHT_CYCLE_WINDOW: 4.0,
+                lc_mod.OPT_LIGHT_MAX_RETRIES: 2,
+            }
+        )
+        assert res_fresh_disabled["type"] == "create_entry"
+        assert lc_mod.OPT_LIGHT_COLOR_SEQUENCE not in res_fresh_disabled["data"]
+
+        # Reopening with blank or corrupted sequence still renders valid defaults
+        corrupted_entry = ha_cfg.ConfigEntry(
+            entry_id="entry-corrupt",
+            options={lc_mod.OPT_LIGHT_COLOR_SEQUENCE: 999},
+        )
+        corrupted_flow = cfg_mod.GeckoOptionsFlowHandler(corrupted_entry)
+        corrupted_flow.config_entry = corrupted_entry
+        corrupted_form = await corrupted_flow.async_step_init()
+        seq_marker = next(
+            k
+            for k in corrupted_form["data_schema"].schema
+            if k.schema == lc_mod.OPT_LIGHT_COLOR_SEQUENCE
+        )
+        assert seq_marker.default == lc_mod.format_color_sequence(
+            lc_mod.DEFAULT_LIGHT_COLOR_SEQUENCE
+        )
 
     async def test_spaman_reconnect_rebinds_light_preserving_color(self) -> None:
         """Teardown and reconnect rebinds controller to fresh light preserving color."""
