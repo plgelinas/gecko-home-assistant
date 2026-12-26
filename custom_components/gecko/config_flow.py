@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 import voluptuous as vol
@@ -19,6 +20,42 @@ from .const import (  # pylint: disable=unused-import
     MIN_TARGET_TEMP_KEY,
     SHOW_PING_KEY,
     STARTUP_MESSAGE,
+)
+from .light_color import (
+    DEFAULT_LIGHT_COLOR_CYCLE_ENABLED,
+    DEFAULT_LIGHT_COLOR_SEQUENCE,
+    DEFAULT_LIGHT_COMMAND_TIMEOUT,
+    DEFAULT_LIGHT_CYCLE_WINDOW,
+    DEFAULT_LIGHT_MAX_RETRIES,
+    DEFAULT_LIGHT_RESET_COLOR,
+    DEFAULT_LIGHT_RESET_ENABLED,
+    DEFAULT_LIGHT_RESET_OFF_DELAY,
+    DEFAULT_LIGHT_STEP_OFF_DELAY,
+    DEFAULT_LIGHT_STEP_ON_DELAY,
+    MAX_COMMAND_TIMEOUT,
+    MAX_CYCLE_WINDOW,
+    MAX_MAX_RETRIES,
+    MAX_RESET_OFF_DELAY,
+    MAX_STEP_OFF_DELAY,
+    MAX_STEP_ON_DELAY,
+    MIN_COMMAND_TIMEOUT,
+    MIN_CYCLE_WINDOW,
+    MIN_MAX_RETRIES,
+    MIN_RESET_OFF_DELAY,
+    MIN_STEP_OFF_DELAY,
+    MIN_STEP_ON_DELAY,
+    OPT_LIGHT_COLOR_CYCLE_ENABLED,
+    OPT_LIGHT_COLOR_SEQUENCE,
+    OPT_LIGHT_COMMAND_TIMEOUT,
+    OPT_LIGHT_CYCLE_WINDOW,
+    OPT_LIGHT_MAX_RETRIES,
+    OPT_LIGHT_RESET_COLOR,
+    OPT_LIGHT_RESET_ENABLED,
+    OPT_LIGHT_RESET_OFF_DELAY,
+    OPT_LIGHT_STEP_OFF_DELAY,
+    OPT_LIGHT_STEP_ON_DELAY,
+    format_color_sequence,
+    validate_color_sequence,
 )
 from .spa_manager import GeckoSpaManager
 
@@ -205,34 +242,193 @@ class GeckoOptionsFlowHandler(config_entries.OptionsFlow):
         """Manage the options."""
         return await self.async_step_user()
 
+    @staticmethod
+    def _resolve_default_sequence(current: dict[str, Any], *, is_initial: bool) -> str:
+        """Return a displayable color sequence string for the options form."""
+        raw = current.get(OPT_LIGHT_COLOR_SEQUENCE)
+        if isinstance(raw, str):
+            if is_initial and not raw.strip():
+                return format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE)
+            return raw
+        if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+            return format_color_sequence(raw)
+        return format_color_sequence(DEFAULT_LIGHT_COLOR_SEQUENCE)
+
+    @staticmethod
+    def _validate_light_color_options(
+        user_input: dict[str, Any], errors: dict[str, str]
+    ) -> list[str]:
+        """Validate light color cycling options and return parsed colors."""
+        parsed_colors, seq_error = validate_color_sequence(
+            user_input.get(OPT_LIGHT_COLOR_SEQUENCE, "")
+        )
+        if seq_error is not None:
+            errors[OPT_LIGHT_COLOR_SEQUENCE] = seq_error
+
+        off_delay = float(
+            user_input.get(OPT_LIGHT_STEP_OFF_DELAY, DEFAULT_LIGHT_STEP_OFF_DELAY)
+        )
+        cycle_window = float(
+            user_input.get(OPT_LIGHT_CYCLE_WINDOW, DEFAULT_LIGHT_CYCLE_WINDOW)
+        )
+        if off_delay >= cycle_window:
+            errors[OPT_LIGHT_STEP_OFF_DELAY] = "off_delay_exceeds_window"
+
+        if bool(user_input.get(OPT_LIGHT_RESET_ENABLED, DEFAULT_LIGHT_RESET_ENABLED)):
+            raw_reset_color = user_input.get(
+                OPT_LIGHT_RESET_COLOR, DEFAULT_LIGHT_RESET_COLOR
+            )
+            reset_color = (
+                raw_reset_color.strip() if isinstance(raw_reset_color, str) else ""
+            )
+            if (
+                reset_color
+                and parsed_colors
+                and not any(
+                    c.casefold() == reset_color.casefold() for c in parsed_colors
+                )
+            ):
+                errors[OPT_LIGHT_RESET_COLOR] = "unknown_reset_color"
+
+            reset_off_delay = float(
+                user_input.get(OPT_LIGHT_RESET_OFF_DELAY, DEFAULT_LIGHT_RESET_OFF_DELAY)
+            )
+            if reset_off_delay <= cycle_window:
+                errors[OPT_LIGHT_RESET_OFF_DELAY] = "reset_delay_within_window"
+
+        return parsed_colors
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle a flow initialized by the user."""
-        errors = {}
+        errors: dict[str, str] = {}
+        current = dict(self.options)
         if user_input is not None:
-            # Replaced rather than updated, so that a limit the user has
-            # cleared from the form is removed.
-            self.options = user_input
-            if user_input.get(MIN_TARGET_TEMP_KEY, float("-inf")) < user_input.get(
+            current = dict(user_input)
+            if user_input.get(MIN_TARGET_TEMP_KEY, float("-inf")) >= user_input.get(
                 MAX_TARGET_TEMP_KEY, float("inf")
             ):
+                errors["base"] = "min_above_max"
+
+            if user_input.get(OPT_LIGHT_COLOR_CYCLE_ENABLED, False):
+                parsed_colors = self._validate_light_color_options(user_input, errors)
+                if not errors:
+                    # Replaced rather than updated, so that a temperature limit
+                    # the user cleared from the form is removed.
+                    self.options = dict(user_input)
+                    self.options[OPT_LIGHT_COLOR_SEQUENCE] = format_color_sequence(
+                        parsed_colors
+                    )
+                    return await self._update_options()
+            elif not errors:
+                previous_seq = self.options.get(OPT_LIGHT_COLOR_SEQUENCE)
+                # Replaced rather than updated, so that a temperature limit
+                # the user cleared from the form is removed.
+                self.options = dict(user_input)
+                if OPT_LIGHT_COLOR_SEQUENCE in user_input:
+                    raw_seq = user_input.get(OPT_LIGHT_COLOR_SEQUENCE, "")
+                    if not isinstance(raw_seq, str) or not raw_seq.strip():
+                        if isinstance(previous_seq, str) and previous_seq.strip():
+                            self.options[OPT_LIGHT_COLOR_SEQUENCE] = previous_seq
+                        else:
+                            self.options.pop(OPT_LIGHT_COLOR_SEQUENCE, None)
                 return await self._update_options()
-            errors["base"] = "min_above_max"
+
+        default_sequence = self._resolve_default_sequence(
+            current, is_initial=user_input is None
+        )
 
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
                     vol.Required(
-                        SHOW_PING_KEY, default=self.options.get(SHOW_PING_KEY, False)
+                        SHOW_PING_KEY, default=current.get(SHOW_PING_KEY, False)
                     ): bool,
                     **{
                         vol.Optional(
-                            key, description={"suggested_value": self.options.get(key)}
+                            key, description={"suggested_value": current.get(key)}
                         ): vol.Coerce(float)
                         for key in (MIN_TARGET_TEMP_KEY, MAX_TARGET_TEMP_KEY)
                     },
+                    vol.Required(
+                        OPT_LIGHT_COLOR_CYCLE_ENABLED,
+                        default=current.get(
+                            OPT_LIGHT_COLOR_CYCLE_ENABLED,
+                            DEFAULT_LIGHT_COLOR_CYCLE_ENABLED,
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        OPT_LIGHT_COLOR_SEQUENCE,
+                        default=default_sequence,
+                    ): str,
+                    vol.Required(
+                        OPT_LIGHT_STEP_OFF_DELAY,
+                        default=current.get(
+                            OPT_LIGHT_STEP_OFF_DELAY, DEFAULT_LIGHT_STEP_OFF_DELAY
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_STEP_OFF_DELAY, max=MAX_STEP_OFF_DELAY),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_STEP_ON_DELAY,
+                        default=current.get(
+                            OPT_LIGHT_STEP_ON_DELAY, DEFAULT_LIGHT_STEP_ON_DELAY
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_STEP_ON_DELAY, max=MAX_STEP_ON_DELAY),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_COMMAND_TIMEOUT,
+                        default=current.get(
+                            OPT_LIGHT_COMMAND_TIMEOUT, DEFAULT_LIGHT_COMMAND_TIMEOUT
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_COMMAND_TIMEOUT, max=MAX_COMMAND_TIMEOUT),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_CYCLE_WINDOW,
+                        default=current.get(
+                            OPT_LIGHT_CYCLE_WINDOW, DEFAULT_LIGHT_CYCLE_WINDOW
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_CYCLE_WINDOW, max=MAX_CYCLE_WINDOW),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_MAX_RETRIES,
+                        default=current.get(
+                            OPT_LIGHT_MAX_RETRIES, DEFAULT_LIGHT_MAX_RETRIES
+                        ),
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(min=MIN_MAX_RETRIES, max=MAX_MAX_RETRIES),
+                    ),
+                    vol.Required(
+                        OPT_LIGHT_RESET_ENABLED,
+                        default=current.get(
+                            OPT_LIGHT_RESET_ENABLED, DEFAULT_LIGHT_RESET_ENABLED
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        OPT_LIGHT_RESET_COLOR,
+                        default=current.get(
+                            OPT_LIGHT_RESET_COLOR, DEFAULT_LIGHT_RESET_COLOR
+                        ),
+                    ): str,
+                    vol.Required(
+                        OPT_LIGHT_RESET_OFF_DELAY,
+                        default=current.get(
+                            OPT_LIGHT_RESET_OFF_DELAY, DEFAULT_LIGHT_RESET_OFF_DELAY
+                        ),
+                    ): vol.All(
+                        vol.Coerce(float),
+                        vol.Range(min=MIN_RESET_OFF_DELAY, max=MAX_RESET_OFF_DELAY),
+                    ),
                 }
             ),
             errors=errors,

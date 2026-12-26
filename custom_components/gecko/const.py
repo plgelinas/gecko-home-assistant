@@ -53,6 +53,10 @@ SHOW_PING_KEY = "show_ping"
 MIN_TARGET_TEMP_KEY = "min_target_temp"
 MAX_TARGET_TEMP_KEY = "max_target_temp"
 
+# Light color cycling persistence
+LIGHT_COLOR_STORAGE_VERSION = 1
+LIGHT_COLOR_STORAGE_KEY_PREFIX = f"{DOMAIN}.light_colors"
+
 # Configuration and options
 CONF_SPA_NAME = "spaname"
 CONF_SPA_IDENTIFIER = "spaidentifier"
