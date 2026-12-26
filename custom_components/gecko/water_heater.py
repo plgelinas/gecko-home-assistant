@@ -23,7 +23,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up climate platform."""
     spaman: GeckoSpaManager = hass.data[DOMAIN][entry.entry_id]
-    if spaman.facade is not None:
+    if spaman.can_use_facade and spaman.facade is not None:
         facade: GeckoAsyncFacade = spaman.facade
         water_heaters = []
 
@@ -58,8 +58,11 @@ class GeckoHAWaterHeater(GeckoTemperatureControl, GeckoEntity, WaterHeaterEntity
 
     @property
     def icon(self) -> str:
-        """Return the icon of the sensor."""
-        if self.spaman.facade.mrsteam.is_available:
+        """Return the icon of the water heater."""
+        if (
+            self.spaman.facade is not None
+            and self.spaman.facade.mrsteam.is_available
+        ):
             return "mdi:steam"
         return "mdi:hot-tub"
 

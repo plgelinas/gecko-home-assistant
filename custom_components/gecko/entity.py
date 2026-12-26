@@ -99,7 +99,7 @@ class GeckoEntityBase(Entity):
         return self._entity_category
 
     @property
-    def extra_state_attributes(self) -> str | None:
+    def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return the extra state attributes."""
         return None
 

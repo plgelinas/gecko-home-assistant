@@ -24,7 +24,11 @@ async def async_setup_entry(
 ) -> None:
     """Set up climate platform."""
     spaman: GeckoSpaManager = hass.data[DOMAIN][entry.entry_id]
-    if spaman.facade is not None and spaman.facade.water_heater.is_available:
+    if (
+        spaman.can_use_facade
+        and spaman.facade is not None
+        and spaman.facade.water_heater.is_available
+    ):
         facade: GeckoAsyncFacade = spaman.facade
         async_add_entities(
             [
@@ -80,9 +84,11 @@ class GeckoClimate(GeckoTemperatureControl, GeckoEntity, ClimateEntity):
     @property
     def preset_mode(self) -> str | None:
         """Get the current preset mode."""
-        if self._water_care.mode is None:
-            return "Waiting..."
-        return self._water_care.modes[self._water_care.mode]
+        mode = self._water_care.mode
+        modes = self._water_care.modes
+        if mode is None or not (0 <= mode < len(modes)):
+            return None
+        return modes[mode]
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set the preset mode asynchronously."""
