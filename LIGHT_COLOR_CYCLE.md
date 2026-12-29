@@ -1,6 +1,6 @@
 # Contrôle direct des couleurs de lumière — Bullfrog A7 (2024) / Gecko `in.yt`
 
-Documentation de la mécanique de sélection directe de couleur implémentée dans cette intégration (basée sur `v0.1.34`, branche `feature/light-color-cycle`) et des caractéristiques matérielles mesurées sur un spa **Bullfrog A7 2024** muni d'un pack **Gecko `in.yt`** + **`in.touch 2`**.
+Documentation de la mécanique de sélection directe de couleur implémentée dans cette intégration (`v0.1.34-beta4`, basée sur `v0.1.34` officielle, branche `feature/light-color-cycle`) et des caractéristiques matérielles mesurées sur un spa **Bullfrog A7 2024** muni d'un pack **Gecko `in.yt`** + **`in.touch 2`**.
 
 ---
 
