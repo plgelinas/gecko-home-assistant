@@ -1,124 +1,233 @@
-# Contrôle direct des couleurs de lumière — Bullfrog A7 (2024) / Gecko `in.yt`
+# Click-to-Cycle Spa Light Color Control
 
-Documentation de la mécanique de sélection directe de couleur implémentée dans cette intégration (`v0.1.34-beta4`, basée sur `v0.1.34` officielle, branche `feature/light-color-cycle`) et des caractéristiques matérielles mesurées sur un spa **Bullfrog A7 2024** muni d'un pack **Gecko `in.yt`** + **`in.touch 2`**.
-
----
-
-## 1. Contexte matériel
-
-- **Pack spa :** Gecko `inYT 119 v65.0` (`SpaPack:v40.00 Config:82 Log:81`, `in.touch 2` `EN:70 v14.0 / CO:69 v11.0`).
-- **Sortie lumière (`LI`) :** relais 12 V tout-ou-rien (`UdLi = "HI" / "OFF"`), sans module `in.mix 300` ni bus de données vers le contrôleur LED.
-- **Protocole `geckolib` (`1.0.17`) :**
-  - Les commandes `async_turn_on()` / `async_turn_off()` sur `LI` écrivent `UdLi` de façon **idempotente** (ce n'est pas un bouton bascule) et attendent l'ACK `PACKS` du spa avant de mettre à jour l'état local.
-  - Latence aller-retour RF `in.touch 2` mesurée : **`~0,37 s`** par commande.
-- **Note firmware (important) :**
-  - Aucune mise à jour firmware utilisateur n'existe pour ajouter le contrôle RGB natif sur `in.yt` (limitation matérielle de câblage 2 fils).
-  - Ne pas faire flasher le pack spa sans raison : `geckolib` (`SpaPackStruct.xml` v40.00) impose un plafond strict sans fallback à **`Config: 87 / Log: 83`** pour `in.yt` (ce spa est déjà à `Config: 82 / Log: 81`).
-  - L'app cloud `in.touch 2` prend fin le **1er janvier 2028**, mais le contrôle **100 % local** via cette intégration (UDP port 10022) continuera de fonctionner indéfiniment (contrairement à `in.touch 3`, qui est cloud-only).
+Direct color selection, position tracking, hardware auto-resync, and desync detection for switched 2-wire Gecko spa lights (e.g., Gecko `in.yt` packs with a relay-switched 12 V `LI` output and no `in.mix 300` RGB module).
 
 ---
 
-## 2. Séquence exacte des 12 modes (Bullfrog A7 2024)
+## 1. Hardware Context
 
-Séquence validée en boucle complète sur le spa (mode #11 `Flash` inclut aussi les lumières extérieures) :
+Many spa LED controllers cycle through a fixed sequence of colors and light modes whenever power is briefly interrupted.
 
-| Index | Nom par défaut dans HA | Comportement physique |
+- **Relay output (`LI`):** 2-wire 12 V on/off relay (`UdLi = "HI" / "OFF"`), with no data bus to the LED controller.
+- **`geckolib` (`1.0.17`) protocol:**
+  - `async_turn_on()` / `async_turn_off()` on `LI` write `UdLi` idempotently (not a toggle) and wait for the spa pack `PACKS` ACK before updating local state.
+  - Reference hardware used to measure default timings: **Bullfrog A7 (2024)** with Gecko `inYT 119 v65.0` (`SpaPack:v40.00 Config:82 Log:81`, `in.touch 2` `EN:70 v14.0 / CO:69 v11.0`, measured RF round-trip latency `~0.37 s` per command).
+- **Local-only operation:** Control runs 100% locally over UDP (port 10022) via `in.touch 2` and does not depend on the Gecko cloud service.
+
+---
+
+## 2. Default 12-Mode Sequence (Bullfrog A7 2024)
+
+The default sequence matches a 12-mode Bullfrog A7 (2024) LED controller in hardware cycle order and can be replaced with any comma-separated list of ≥ 2 unique names in the integration options.
+
+| Index | Default Name | Physical Behavior |
 |---:|---|---|
-| 0 | `Rouge` | Couleur fixe rouge |
-| 1 | `Vert` | Couleur fixe vert |
-| 2 | `Bleu` | Couleur fixe bleu |
-| 3 | `Vert lime` | Couleur fixe jaune/vert (style cornichon) |
-| 4 | `Cyan` | Couleur fixe cyan |
-| 5 | `Jaune` | Couleur fixe jaune |
-| 6 | `Mauve` | Couleur fixe mauve |
-| 7 | `Blanc froid` | Couleur fixe blanc très froid / bleu très pâle |
-| 8 | **`Carrousel`** *(point de reset matériel)* | Changement de couleurs sans dégradé |
-| 9 | `Dégradé lent` | Transition dégradée lente |
-| 10 | `Flash` | Clignotement (intérieur + extérieur) |
-| 11 | `Dégradé rapide` | Transition dégradée rapide |
+| 0 | `Rouge` | Solid red |
+| 1 | `Vert` | Solid green |
+| 2 | `Bleu` | Solid blue |
+| 3 | `Vert lime` | Solid lime green |
+| 4 | `Cyan` | Solid cyan |
+| 5 | `Jaune` | Solid yellow |
+| 6 | `Mauve` | Solid purple |
+| 7 | `Blanc froid` | Solid cool white |
+| 8 | **`Carrousel`** *(hardware reset target)* | Step color cycle |
+| 9 | `Dégradé lent` | Slow fade transition |
+| 10 | `Flash` | Strobe (interior + exterior) |
+| 11 | `Dégradé rapide` | Fast fade transition |
 
 ---
 
-## 3. Comportement temporel mesuré du contrôleur LED (modèle à 3 zones)
+## 3. Three-Zone Hardware Timing Model
 
-Tests chronométrés directement dans Home Assistant Core sur le spa (durée `OFF` réelle entre `off` et `on` confirmés) :
+Measured on the reference spa (actual confirmed `OFF` duration between `off` and `on` confirmations):
 
-| Durée `OFF` mesurée | Résultat observé sur le spa | Zone matérielle |
+| Measured `OFF` Duration | Observed Hardware Result | Hardware Zone |
 |---|---|---|
-| `1,37 s`, `2,07 s`, `3,01 s` | Avance de **`+1` mode** (`Rouge → Vert`, `Flash → Dégradé rapide`) | **Zone 1 : Clic suivant (`+1`)** |
-| `3,37 s`, `5,37 s` | Saute toujours sur **`Carrousel` (index 8)** *(vérifié depuis `Bleu` et depuis `Rouge`)* | **Zone 2 : Reset / Sync matériel** |
-| `7,47 s`, `9,97 s`, `17,8 s` | Rallume sur la **même couleur** | **Zone 3 : Mémoire** |
+| `1.37 s`, `2.07 s`, `3.01 s` | Advances **`+1` mode** | **Zone 1: Step (`+1`)** |
+| `3.37 s`, `5.37 s` | Jumps to **`Carrousel` (index 8)** from any color | **Zone 2: Hardware Reset / Sync** |
+| `7.47 s`, `9.97 s`, `17.8 s` | Restores the **same color** | **Zone 3: Memory** |
 
-### Seuils retenus dans l'intégration (avec marges de sécurité)
+### Default Classification Thresholds
 
-| Plage de durée `OFF` | Action de l'intégration |
+| `OFF` Duration Band | Integration Action |
 |---|---|
-| `< 0,2 s` | Ignoré (micro-rebond) |
-| `0,2 s – 3,0 s` (`light_cycle_window`) | Avance l'index de **`+1`** |
-| `3,0 s – 3,3 s` *(zone grise 1)* | Marque **`color out of sync`** par prudence |
-| `3,3 s – 5,8 s` *(bande de reset)* | Positionne l'index sur **`Carrousel`** et efface `color out of sync` |
-| `5,8 s – 7,4 s` *(zone grise 2)* | Marque **`color out of sync`** par prudence |
-| `≥ 7,4 s` | Conserve la couleur mémorisée |
+| `< 0.2 s` | Ignored (debounce) |
+| `0.2 s – 3.0 s` (`light_cycle_window`) | Advances tracked index by **`+1`** |
+| `3.0 s – 3.3 s` *(grey zone 1)* | Flags **`color out of sync`** |
+| `3.3 s – 5.8 s` *(reset band)* | Sets tracked index to `light_reset_color` and clears `color out of sync` |
+| `5.8 s – 7.4 s` *(grey zone 2)* | Flags **`color out of sync`** |
+| `≥ 7.4 s` | Keeps previously tracked color |
+
+If your LED controller only supports 2 zones (short off advances, long off restores memory without a medium-off reset), disable `light_reset_enabled` in the options flow.
 
 ---
 
-## 4. Fonctionnement dans Home Assistant
+## 4. Entities & State Attributes
 
-### Entités exposées
+When enabled, each switched spa light (`<light>`) gains Home Assistant `LightEntityFeature.EFFECT` support plus up to four companion entities:
 
-| Entité | Rôle |
-|---|---|
-| `light.spa_grave_light` | Lumière principale avec **Effets** (`effect_list` des 12 modes) pour choisir directement une couleur, état maintenu `on` sans clignotement UI durant une rotation, et attributs `tracked_color`, `color_index`, `color_sync_status`, `target_color`, `cycle_progress` (`→ Bleu…`) et `color_sync_warning`. |
-| `select.spa_spa_grave_light_sync_color` *(Config)* | **Calibration manuelle** : indique à HA quelle couleur est réellement affichée **sans cliquer sur le spa** (efface `color out of sync`). |
-| `button.spa_spa_grave_light_auto_resync_color` *(Config)* | **Auto-resync matériel** : exécute une coupure de `4,0 s` (~`4,37 s` réel) pour ramener physiquement le spa sur **`Carrousel`** et resynchroniser HA automatiquement. |
-| `button.spa_spa_grave_light_next_color` | Avance d'exactement **+1 cran** (n'utilise jamais le raccourci reset). |
-| `binary_sensor.spa_spa_grave_light_color_out_of_sync` *(Diagnostic)* | Passe à `on` (`problem`) si la position suivie est incertaine (commande non confirmée, coupure dans une zone grise, clic externe en cours de rotation, déconnexion ou redémarrage pendant une rotation). |
+| Entity | Category | Role |
+|---|---|---|
+| `light.<spa>_light` | Primary | Standard ON/OFF light exposing `effect_list` / `effect` for direct color selection. Stays `on` during internal cycling pulses to avoid UI flicker. |
+| `button.<spa>_light_next_color` | Primary | Advances by **exactly `+1` step** (never uses the hardware reset shortcut). |
+| `select.<spa>_light_sync_color` | Config | **Manual calibration:** sets the tracked color to match the physical light **without toggling the relay**, clearing `color out of sync`. |
+| `button.<spa>_light_auto_resync_color` | Config | **Hardware auto-resync** *(present when `light_reset_enabled` is enabled)*: executes a medium `OFF` pulse (`light_reset_off_delay`) to physically re-home the LED controller to `light_reset_color`. |
+| `binary_sensor.<spa>_light_color_out_of_sync` | Diagnostic (`problem`) | `on` when tracked position may be uncertain (unconfirmed command, pulse in a grey zone, external toggle during cycling, disconnect or restart mid-cycle). |
 
-### Mécanismes clés
+### Extra State Attributes
 
-1. **Confirmation de chaque étape & réessais :**
-   - Chaque `OFF` et `ON` attend la confirmation réelle du spa (timeout `1,3 s`, jusqu'à `2` réessais espacés de `0,2 s`).
-   - La durée `OFF` **pire cas** (`confirmation ON − premier envoi OFF`) est vérifiée : si une latence réseau fait dépasser `light_cycle_window` (`2,5 s`), la rotation s'arrête immédiatement et lève `color out of sync`.
-2. **Raccourci automatique via Reset `Carrousel` :**
-   - Lorsque passer par un Reset matériel (`4,0 s` → `Carrousel`) économise plus de 2 clics par rapport à une rotation directe (ex. `Rouge → Carrousel` : 1 coupure au lieu de 8 clics ; `Rouge → Dégradé rapide` : 1 reset + 3 clics au lieu de 11), l'intégration choisit automatiquement le raccourci (plus rapide **et** resynchronise physiquement le contrôleur au passage).
-3. **Auto-récupération en cas de décalage :**
-   - Si `color out of sync` est actif et que tu demandes une couleur sur `light.spa_grave_light`, l'intégration exécute d'abord un Reset matériel (`4,0 s → Carrousel`), puis avance exactement jusqu'à la couleur demandée — plus besoin de recalibrer manuellement après une panne de courant ou un décalage.
-4. **Suivi des clics manuels & persistance :**
-   - Tout `OFF → ON` fait manuellement (dans HA ou sur le clavier du spa) met à jour la position suivie selon les 3 zones ci-dessus.
-   - L'état (`current_color`, `current_index`, `sync_uncertain`, `sync_reason`) est persisté dans le stockage interne HA (`Store`, clé `gecko.light_colors.<entry_id>`) et survit aux redémarrages HA et reconnexions `in.touch 2`.
-5. **Retargeting & annulation propres :**
-   - Changer de couleur cible en cours de rotation redirige directement la boucle sans repartir de zéro.
-   - Appeler `light.turn_off` en cours de rotation arrête immédiatement le cycle et laisse la lumière éteinte en conservant la dernière position confirmée.
+Exposed on `light.<spa>_light`, `select.<spa>_light_sync_color`, and `binary_sensor.<spa>_light_color_out_of_sync`:
+
+| Attribute | Example / Values | Description |
+|---|---|---|
+| `tracked_color` | `"Bleu"` | Currently tracked color name (retained while light is `off`). |
+| `color_index` | `2` | Zero-based index in the configured sequence. |
+| `color_sync_status` | `"synced"`, `"cycling"`, `"uncertain"` | Current synchronization state. |
+| `target_color` | `"Jaune"` or `null` | Requested destination color while cycling (`null` when idle). |
+| `cycle_progress` | `"→ Jaune…"` | Present only while actively cycling to a target color. |
+| `color_sync_warning` | `"Off pulse took up to …"` | Present only when `color_sync_status` is `"uncertain"`. |
 
 ---
 
-## 5. Options configurables (Paramètres → Intégrations → Gecko → Configurer)
+## 5. State Machine Mechanics
 
-| Option | Clé | Défaut | Plage | Description |
+1. **Confirmed steps & retries:** Each `OFF` and `ON` command waits for spa confirmation (`light_command_timeout`), retrying up to `light_max_retries` times with backoff.
+2. **Worst-case OFF window check:** Each step verifies `ON confirmed − first OFF sent <= light_cycle_window`. If retries or RF latency exceed the window, cycling stops immediately and flags `color out of sync`.
+3. **Hardware reset shortcuts:** When `light_reset_enabled` is true and resetting + stepping saves more than 2 clicks over stepping forward directly, the controller uses the reset path (faster and physically re-homes the LED controller).
+4. **Automatic desync recovery:** When `color out of sync` is active and hardware reset is enabled, requesting any color via `light.turn_on` automatically performs a hardware reset pulse first and then steps to the requested target.
+5. **Dynamic retargeting & cancellation:** Selecting a different target color mid-cycle redirects the active loop in place. Calling `light.turn_off` mid-cycle aborts immediately and leaves the light off while preserving the last confirmed position.
+6. **External click tracking & persistence:** Manual `OFF → ON` toggles from the spa keypad or app update tracked state according to the 3 timing zones. State (`current_color`, `current_index`, `sync_uncertain`, `sync_reason`) is persisted via Home Assistant `Store` (`gecko.light_colors.<entry_id>`) across restarts and reconnects.
+
+---
+
+## 6. Configuration Options
+
+Configure via **Settings → Devices & Services → Gecko → Configure**:
+
+| Option | Key | Default | Range | Description |
 |---|---|---:|---|---|
-| Activer la sélection directe | `light_color_cycle_enabled` | `true` | bool | Active/désactive les effets de couleur et les entités associées |
-| Séquence des couleurs | `light_color_sequence` | Les 12 modes Bullfrog A7 | ≥ 2 noms uniques | Liste ordonnée séparée par des virgules |
-| Délai éteint par étape | `light_step_off_delay` | `0,6 s` | `0,2 – 5,0 s` | Temps confirmé `OFF` avant de rallumer (~`0,97 s` réel avec latence RF) |
-| Délai allumé entre étapes | `light_step_on_delay` | `1,0 s` | `0,2 – 5,0 s` | Pause confirmée `ON` entre deux clics consécutifs (~`1,22 s` réel) |
-| Timeout de confirmation | `light_command_timeout` | `1,3 s` | `1,0 – 15,0 s` | Attente max d'une confirmation du spa avant réessai |
-| Fenêtre max clic `+1` | `light_cycle_window` | `3,0 s` | `0,5 – 15,0 s` | Au-delà, une coupure n'est plus considérée comme un `+1` fiable |
-| Réessais max par commande | `light_max_retries` | `2` | `0 – 5` | Nombre de tentatives supplémentaires si une commande n'est pas confirmée |
-| Activer le reset matériel | `light_reset_enabled` | `true` | bool | Active l'auto-resync, le raccourci `Carrousel` et le suivi 3 zones |
-| Couleur de reset matériel | `light_reset_color` | `Carrousel` | Nom dans la séquence | Mode atteint après une coupure moyenne |
-| Délai éteint de reset | `light_reset_off_delay` | `4,0 s` | `1,0 – 12,0 s` | Temps confirmé `OFF` pour déclencher le reset (~`4,37 s` réel) |
+| Enable click-to-cycle light color selection | `light_color_cycle_enabled` | `true` | bool | Enables light effects and companion entities; disabling reverts to plain ON/OFF. |
+| Light color sequence | `light_color_sequence` | 12 Bullfrog A7 modes | ≥ 2 unique names | Comma-separated ordered list of colors/modes. |
+| Off pulse delay per color step | `light_step_off_delay` | `0.6 s` | `0.2 – 5.0 s` | Confirmed `OFF` hold time per `+1` step (must be `< light_cycle_window`). |
+| On settle delay between color steps | `light_step_on_delay` | `1.0 s` | `0.2 – 5.0 s` | Confirmed `ON` settle pause between consecutive steps. |
+| Spa command confirmation timeout | `light_command_timeout` | `1.3 s` | `1.0 – 15.0 s` | Max wait for spa confirmation before retrying. |
+| Maximum off pulse window | `light_cycle_window` | `3.0 s` | `0.5 – 15.0 s` | Max `OFF` duration still treated as a valid `+1` click. |
+| Maximum retries per command | `light_max_retries` | `2` | `0 – 5` | Retry attempts per unconfirmed command. |
+| Enable hardware medium-OFF reset | `light_reset_enabled` | `true` | bool | Enables auto-resync, reset shortcuts, and 3-zone tracking. |
+| Hardware reset color | `light_reset_color` | `Carrousel` | Name in sequence | Target mode reached after a medium `OFF` pulse. |
+| Hardware reset off delay | `light_reset_off_delay` | `4.0 s` | `1.0 – 12.0 s` | Confirmed `OFF` hold time for hardware reset (must be `> light_cycle_window`). |
 
 ---
 
-## 6. Utilisation & dépannage rapide
+## 7. Dashboard & Service Examples
 
-- **Choisir une couleur directement :**
-  - Dans HA : appui long sur la carte **Lumière** (`light.spa_grave_light`) → menu **Effet** → choisir la couleur (ou appeler l'action `light.turn_on` avec `effect: "Jaune"`).
-- **Si un décalage survient (`Light color out of sync = on`, ex. après coupure de courant) :**
-  - **Automatique :** il suffit de choisir n'importe quelle couleur sur `light.spa_grave_light` (ou d'appuyer sur **`Light auto resync color`**) → le spa se recalera matériellement via `Carrousel`.
-  - **Manuel sans cliquer :** sélectionner la couleur réellement affichée dans **`Light sync color`**.
-- **Si des clics sautent occasionnellement (signal RF faible) :**
-  - Augmenter légèrement `light_step_on_delay` (ex. `1,2 s`) dans **Configurer** (et vérifier `sensor.spa_grave_rf_signal`).
-- **Référence code & tests :**
-  - Logique : `custom_components/gecko/light_color.py`
-  - Entités HA : `light.py`, `select.py`, `button.py`, `binary_sensor.py`, `spa_manager.py`, `config_flow.py`
-  - Tests automatisés : `tests/test_light_color.py`, `tests/test_ha_platforms.py`, `tests/test_entities.py`
+### Native Home Assistant Dashboard (Sections View)
+
+Uses only built-in Home Assistant `tile` cards and the native `light-effect` dropdown feature. Replace `my_spa_light` with your entity slug.
+
+```yaml
+type: grid
+cards:
+  - type: heading
+    heading: Spa Lighting
+    icon: mdi:lightbulb
+
+  - type: tile
+    entity: light.my_spa_light
+    name: Spa Light
+    features:
+      - type: light-effect
+        style: dropdown
+
+  - type: tile
+    entity: button.my_spa_light_next_color
+    name: Next Color
+    icon: mdi:skip-next
+    grid_options:
+      columns: 6
+
+  - type: tile
+    entity: binary_sensor.my_spa_light_color_out_of_sync
+    name: Color Sync
+    grid_options:
+      columns: 6
+
+  - type: tile
+    entity: button.my_spa_light_auto_resync_color
+    name: Auto-Resync Color
+    icon: mdi:sync
+    grid_options:
+      columns: 6
+    visibility:
+      - condition: state
+        entity: binary_sensor.my_spa_light_color_out_of_sync
+        state: "on"
+
+  - type: tile
+    entity: select.my_spa_light_sync_color
+    name: Sync Color
+    icon: mdi:eyedropper
+    features:
+      - type: select-options
+        style: dropdown
+    grid_options:
+      columns: 6
+    visibility:
+      - condition: state
+        entity: binary_sensor.my_spa_light_color_out_of_sync
+        state: "on"
+```
+
+### Actions (Automations & Scripts)
+
+Select a color directly (turns the light on if currently off):
+
+```yaml
+action: light.turn_on
+target:
+  entity_id: light.my_spa_light
+data:
+  effect: "Bleu"
+```
+
+Advance by `+1` step:
+
+```yaml
+action: button.press
+target:
+  entity_id: button.my_spa_light_next_color
+```
+
+Trigger hardware auto-resync:
+
+```yaml
+action: button.press
+target:
+  entity_id: button.my_spa_light_auto_resync_color
+```
+
+Manually recalibrate tracked position without toggling the spa:
+
+```yaml
+action: select.select_option
+target:
+  entity_id: select.my_spa_light_sync_color
+data:
+  option: "Rouge"
+```
+
+---
+
+## 8. Troubleshooting & Code Reference
+
+- **Initial calibration or desync after power outage:**
+  - With hardware reset enabled, select any color on `light.<spa>_light` or press `button.<spa>_light_auto_resync_color` to physically re-home the LED controller.
+  - Without toggling the relay, select the currently displayed color in `select.<spa>_light_sync_color`.
+- **Skipped steps on weak RF links:**
+  - Slightly increase `light_step_on_delay` (e.g., `1.2 s`) in the integration options and inspect the `RF Signal` diagnostic sensor.
+- **Repeated out-of-sync warnings:**
+  - Check `color_sync_warning` on `light.<spa>_light` or `binary_sensor.<spa>_light_color_out_of_sync` to identify whether timeouts (`light_command_timeout`) or pulse durations (`light_cycle_window`) are being exceeded.
+- **Implementation & tests:**
+  - State machine & timing logic: `custom_components/gecko/light_color.py`
+  - HA platform wiring: `light.py`, `select.py`, `button.py`, `binary_sensor.py`, `spa_manager.py`, `config_flow.py`
+  - Automated tests: `tests/test_light_color.py`, `tests/test_ha_platforms.py`, `tests/test_entities.py`
